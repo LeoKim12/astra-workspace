@@ -1,0 +1,24 @@
+# Ignore nested Git repositories and heavy SDK/build trees
+01_mpu_yocto/sdk/
+01_mpu_yocto/doc/
+01_mpu_yocto/shared-cache/
+01_mpu_yocto/toolchains/
+
+02_mcu_rtos/
+
+03_npu_torq/torq-examples/
+03_npu_torq/torq-tools/
+03_npu_torq/.venv*
+03_npu_torq/.uv-*
+
+04_tools/usb-tool/
+04_tools/platform-tools/
+04_tools/bin/
+
+# Python / OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+
+.agents/
+.cfg

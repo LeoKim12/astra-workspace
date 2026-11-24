@@ -1,0 +1,39 @@
+{
+	"folders": [
+		{
+			"name": "01_mpu_yocto",
+			"path": "01_mpu_yocto"
+		},
+		{
+			"name": "02_mcu_rtos",
+			"path": "02_mcu_rtos"
+		},
+		{
+			"name": "03_npu_torq",
+			"path": "03_npu_torq"
+		},
+		{
+			"name": "04_tools",
+			"path": "04_tools"
+		}
+	],
+	"settings": {
+		"files.watcherExclude": {
+			"**/build/tmp/**": true,
+			"**/build-*/tmp/**": true,
+			"**/shared-cache/**": true,
+			"**/sstate-cache/**": true,
+			"**/downloads/**": true,
+			"**/.venv*/**": true
+		},
+		"search.exclude": {
+			"**/build/tmp/**": true,
+			"**/build-*/tmp/**": true,
+			"**/shared-cache/**": true,
+			"**/sstate-cache/**": true,
+			"**/downloads/**": true,
+			"**/.venv*/**": true
+		}
+	}
+}
+
