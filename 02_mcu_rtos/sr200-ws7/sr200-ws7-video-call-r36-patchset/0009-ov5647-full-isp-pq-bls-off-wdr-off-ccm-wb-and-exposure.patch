@@ -1,0 +1,141 @@
+From: Leo Kim <leo.kim@synaptics.com>
+Subject: [PATCH 09/10] ov5647: tune Full ISP PQ defaults (BLS=OFF, WDR=OFF, CCM, CPROC) and HD exposure
+
+OV5647 already runs on-sensor BLC (0x4000=0x09); Full ISP default BLS=64
+caused unsigned underflow wrapping dark pixels to pure white, while default
+WDR v52 lifted shadows and default EE/DMSC over-sharpened edges.
+Register pfnSetIspDefault in ov5647_isp.c (using static structs to avoid
+thread stack overflow) to set BLS=OFF, WDR=OFF, EE=OFF, mild DMSC sharpen
+(80/80, denoise=1), indoor 4000K-5000K OV5647 CCM v11, and CPROC 1.06x.
+Also increase OV5647 HD/FHD manual exposure up to 1350 lines (~31ms).
+
+--- a/astra_sr/sr22x/drivers/isp/mpp/component/sensor/omnivision_ov5647/ov5647_isp.c
++++ b/astra_sr/sr22x/drivers/isp/mpp/component/sensor/omnivision_ov5647/ov5647_isp.c
+@@ -12,6 +12,12 @@
+ #include "vsi_comm_video.h"
+ #include "vsi_comm_isp.h"
+ #include "vsi_comm_sns.h"
++#include "mpi_isp_bls_v11.h"
++#include "mpi_isp_wdr.h"
++#include "mpi_isp_ee.h"
++#include "mpi_isp_dmsc_v20.h"
++#include "mpi_isp_ccm_v11.h"
++#include "mpi_isp_cproc.h"
+ 
+ LOG_MODULE_REGISTER(ov5647_isp, CONFIG_VIDEO_LOG_LEVEL);
+ static const struct i2c_dt_spec sensor_i2c = I2C_DT_SPEC_GET(DT_NODELABEL(ov5647_csi1));
+@@ -107,6 +113,90 @@
+     ARG_UNUSED(on);
+     return state(p) ? VSI_SUCCESS : VSI_ERR_ILLEGAL_PARAM;
+ }
++static int set_isp_default(ISP_PORT p)
++{
++    if (p.devId != 0) {
++        return VSI_SUCCESS;
++    }
++
++    int rc_wdr = -1, rc_ee = -1, rc_dmsc = -1, rc_bls = -1, rc_ccm = -1, rc_cproc = -1;
++
++    static ISP_WDR_ATTR_S wdr;
++    if (VSI_MPI_ISP_GetWdrAttr(p, &wdr) == VSI_SUCCESS) {
++        wdr.enable = 0;
++        rc_wdr = VSI_MPI_ISP_SetWdrAttr(p, &wdr);
++    }
++
++    static ISP_EE_ATTR_S ee;
++    if (VSI_MPI_ISP_GetEeAttr(p, &ee) == VSI_SUCCESS) {
++        ee.enable = 0;
++        ee.curveEnable = 0;
++        ee.caEnable = 0;
++        ee.dciEnable = 0;
++        rc_ee = VSI_MPI_ISP_SetEeAttr(p, &ee);
++    }
++
++    static ISP_DMSC_V20_ATTR_S dmsc;
++    if (VSI_MPI_ISP_GetDmscV20Attr(p, &dmsc) == VSI_SUCCESS) {
++        dmsc.opType = OP_TYPE_MANUAL;
++        dmsc.sharpenEnable = 1;
++        dmsc.sharpenLineEnable = 0;
++        dmsc.manualAttr.sharpenAttr.sharpenFactorBlack = 80;
++        dmsc.manualAttr.sharpenAttr.sharpenFactorWhite = 80;
++        dmsc.manualAttr.sharpenAttr.sharpenClipBlack = 100;
++        dmsc.manualAttr.sharpenAttr.sharpenClipWhite = 100;
++        dmsc.manualAttr.sharpenAttr.denoise = 1;
++        rc_dmsc = VSI_MPI_ISP_SetDmscV20Attr(p, &dmsc);
++    }
++
++    /* OV5647 already runs on-sensor BLC (0x4000=0x09); Full ISP BLS=64
++     * causes unsigned underflow wrapping dark pixels (<64) to pure white! */
++    static ISP_BLS_V11_ATTR_S bls;
++    if (VSI_MPI_ISP_GetBlsV11Attr(p, &bls) == VSI_SUCCESS) {
++        bls.enable = 0;
++        bls.bitWidth = 12;
++        bls.opType = OP_TYPE_MANUAL;
++        for (int i = 0; i < 4; i++) {
++            bls.manualAttr.blackLevel[i] = 0;
++        }
++        rc_bls = VSI_MPI_ISP_SetBlsV11Attr(p, &bls);
++    }
++
++    /* OV5647 indoor 4000K-5000K CCM (Q7 fixed-point, row sum = 128 = 1.0)
++     * Converts raw Bayer RGB to accurate sRGB (vivid red/blue/yellow, neutral white). */
++    static ISP_CCM_V11_ATTR_S ccm;
++    if (VSI_MPI_ISP_GetCcmV11Attr(p, &ccm) == VSI_SUCCESS) {
++        static const vsi_s16_t ov5647_ccm[9] = {
++            218, -70, -20,
++            -45, 199, -26,
++            -13, -77, 218
++        };
++        ccm.opType = OP_TYPE_MANUAL;
++        for (int i = 0; i < 9; i++) {
++            ccm.manualAttr.colorMatrix[i] = ov5647_ccm[i];
++        }
++        ccm.manualAttr.rOffset = 0;
++        ccm.manualAttr.gOffset = 0;
++        ccm.manualAttr.bOffset = 0;
++        rc_ccm = VSI_MPI_ISP_SetCcmV11Attr(p, &ccm);
++    }
++
++    static ISP_CPROC_ATTR_S cproc;
++    if (VSI_MPI_ISP_GetCprocAttr(p, &cproc) == VSI_SUCCESS) {
++        cproc.enable = 1;
++        cproc.opType = OP_TYPE_MANUAL;
++        cproc.manualAttr.brightness = 0;
++        cproc.manualAttr.contrast = 136;    /* 1.06x */
++        cproc.manualAttr.saturation = 136;  /* 1.06x */
++        cproc.manualAttr.hue = 0;
++        rc_cproc = VSI_MPI_ISP_SetCprocAttr(p, &cproc);
++    }
++
++    LOG_INF("OV5647 Full ISP defaults: WDR=OFF(%d) EE=OFF(%d) DMSC=80(%d) BLS=OFF(%d) CCM(%d) CPROC(%d)",
++            rc_wdr, rc_ee, rc_dmsc, rc_bls, rc_ccm, rc_cproc);
++    return VSI_SUCCESS;
++}
++
+ static int isp_funcs(ISP_SNS_FUNC_S *f)
+ {
+     if (!f) { return VSI_ERR_NULL_PTR; }
+@@ -114,7 +204,7 @@
+     f->pfnSensorInit = sensor_init; f->pfnSensorExit = sensor_exit;
+     f->pfnWriteReg = write_reg; f->pfnReadReg = read_reg;
+     f->pfnSetMode = metadata_mode; f->pfnSetStream = stream_metadata;
+-    /* Optional pfnSetIspDefault is intentionally absent: no OV5647 calibration supplied. */
++    f->pfnSetIspDefault = set_isp_default;
+     return VSI_SUCCESS;
+ }
+ static int ae_default(ISP_PORT p, AE_SNS_DEFAULT_S *ae)
+--- a/synaptics/drivers/video/ov5647.c
++++ b/synaptics/drivers/video/ov5647.c
+@@ -104,8 +104,10 @@
+ 	}
+ 	ret = wr16(dev, 0x380e, d->mode->vts);
+ 	if (ret) { return ret; }
+-	/* Manual exposure in line units, matching Linux's default control setup. */
+-	uint32_t exposure = MIN(1000U, (uint32_t)d->mode->vts - 4U);
++	/* Manual exposure in line units: 1350 lines for HD modes (~31 ms @ 30fps, VTS=1435). */
++	uint32_t exposure = (d->mode->width > 640U)
++			    ? MIN(1350U, (uint32_t)d->mode->vts - 4U)
++			    : MIN(1000U, (uint32_t)d->mode->vts - 4U);
+ 	if ((ret = wr(dev, 0x3503, 0x03)) ||
+ 	    (ret = wr(dev, 0x3500, (exposure >> 12) & 0x0f)) ||
+ 	    (ret = wr(dev, 0x3501, (exposure >> 4) & 0xff)) ||

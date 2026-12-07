@@ -25,8 +25,11 @@ case "$MODE" in
   call)
     BUILD_DIR="${BUILD_BASE}"
     ;;
+  full-isp)
+    BUILD_DIR="${PORT_WS}/build/video_call_demo_ov5647_ws7_full_isp"
+    ;;
   *)
-    echo "Usage: $0 [live-rx-restart|gui|video|call]" >&2
+    echo "Usage: $0 [live-rx-restart|full-isp|gui|video|call]" >&2
     exit 2
     ;;
 esac

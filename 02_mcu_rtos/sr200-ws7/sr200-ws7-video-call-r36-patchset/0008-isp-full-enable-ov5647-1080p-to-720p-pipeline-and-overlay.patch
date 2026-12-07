@@ -1,0 +1,314 @@
+From: Leo Kim <leo.kim@synaptics.com>
+Subject: [PATCH 08/10] isp-full: enable OV5647 Full ISP 1080p->720p supersampled pipeline and overlay
+
+Add full_only.overlay (disables isp_lite0, enables isp_full0 on CSI1),
+power up srampwr_ispfull (0x541370AC) before HAL open, configure Full ISP
+for OV5647 1920x1080@30fps (1:1 non-binned) hardware-downscaled to
+1280x720@15fps NV12, and tune Full ISP WB (1200/1024/1024/1500), gain (2x),
+gamma (preset 1), and light 2DNR (16/80).
+
+--- /dev/null
++++ b/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/full_only.overlay
+@@ -0,0 +1,7 @@
++/ {
++    chosen { /delete-property/ zephyr,isp-rpc-uart; };
++};
++&isp_lite0 { status = "disabled"; };
++&isp_full0 { status = "okay"; };
++&isp_full0_in { remote-endpoint-label = "csiout_out0"; };
++&csiout_out0 { remote-endpoint-label = "isp_full0_in"; };
+--- a/synaptics/drivers/video/video_syna_sr2xx_isp.c
++++ b/synaptics/drivers/video/video_syna_sr2xx_isp.c
+@@ -1786,8 +1786,19 @@
+ 		goto err_unlock_hal;
+ 	}
+ 
++	/* Power up CSI RX2 IPI0 and ISP SRAM domains BEFORE HAL open/init
++	 * (reset default is SD=1). */
++	if (cfg->device_id == 0U) {
++		*(volatile uint32_t *)0x541370A0UL = 0x0U; /* srampwr_csirx2i0 */
++		*(volatile uint32_t *)0x541370ACUL = 0x0U; /* srampwr_ispfull  */
++	} else if (cfg->device_id == 1U) {
++		*(volatile uint32_t *)0x541370A0UL = 0x0U; /* srampwr_csirx2i0 */
++		*(volatile uint32_t *)0x541370A4UL = 0x0U; /* srampwr_isplite  */
++	}
++
+ 	ret = data->ops->open(data->handle, &hal_cfg);
+ 	if (ret != 0) {
++		LOG_ERR("HAL open failed: %d", ret);
+ 		goto err_destroy_pool_locked;
+ 	}
+ 	data->hal_opened = true;
+--- a/synaptics/subsys/media/pipelines/include/ov5647_video_call_config.h
++++ b/synaptics/subsys/media/pipelines/include/ov5647_video_call_config.h
+@@ -1,5 +1,18 @@
+ /* SPDX-License-Identifier: Apache-2.0 */
+ #pragma once
++#include <zephyr/devicetree.h>
++#include <zephyr/drivers/video.h>
++#if DT_NODE_HAS_STATUS(DT_NODELABEL(isp_full0), okay)
++/* Full ISP: OV5647 1920x1080@30fps (1:1 non-binned) -> HW scale -> 1280x720 (720p) NV12 */
++#define ISP_INPUT_WIDTH 1920U
++#define ISP_INPUT_HEIGHT 1080U
++#define ISP_INPUT_FORMAT VIDEO_PIX_FMT_SBGGR10P
++#define ISP_OUTPUT_WIDTH 1280U
++#define ISP_OUTPUT_HEIGHT 720U
++#define ISP_OUTPUT_FORMAT VIDEO_PIX_FMT_NV12
++#define ISP_SENSOR_FPS 30U
++#else
++/* ISP Lite: OV5647 640x480@60fps -> 640x480 NV12 */
+ #define ISP_INPUT_WIDTH 640U
+ #define ISP_INPUT_HEIGHT 480U
+ #define ISP_INPUT_FORMAT VIDEO_PIX_FMT_SBGGR10P
+@@ -7,3 +20,4 @@
+ #define ISP_OUTPUT_HEIGHT 480U
+ #define ISP_OUTPUT_FORMAT VIDEO_PIX_FMT_NV12
+ #define ISP_SENSOR_FPS 60U
++#endif
+--- a/synaptics/subsys/media/plugins/src/CameraSourceLiteOV5647.cpp
++++ b/synaptics/subsys/media/plugins/src/CameraSourceLiteOV5647.cpp
+@@ -35,6 +35,14 @@
+ #include <zephyr/video/video.h>
+ }
+ 
++#if DT_NODE_HAS_STATUS(DT_NODELABEL(isp_full0), okay)
++#define OV5647_ISP_NODE    DT_NODELABEL(isp_full0)
++#define OV5647_ISP_IS_FULL 1
++#else
++#define OV5647_ISP_NODE    DT_NODELABEL(isp_lite0)
++#define OV5647_ISP_IS_FULL 0
++#endif
++
+ namespace MediaFramework {
+ namespace Components {
+ 
+@@ -193,14 +201,14 @@
+         }
+     }
+ 
+-    const struct device* dev = DEVICE_DT_GET(DT_NODELABEL(isp_lite0));
++    const struct device* dev = DEVICE_DT_GET(OV5647_ISP_NODE);
+ 
+     if (!device_is_ready(dev)) {
+         LOG_ERR("ISP device not ready\n");
+         return Media_ErrorType::Media_ErrorInvalidState;
+     }
+ 
+-    /* Preserve the proven manual exposure/gain mode before ISP opens. */
++    /* Keep manual exposure/gain mode for deterministic OV5647 sensor behavior. */
+     struct video_control ae = { .id = VIDEO_CID_SYNA_ISP_AE_ENABLE, .val = 0 };
+     if (video_set_ctrl(dev, &ae) != 0) {
+         LOG_ERR("OV5647: disabling ISP AE failed");
+@@ -225,8 +233,13 @@
+         return Media_ErrorType::Media_ErrorUndefined;
+     }
+ 
+-    /* ---- FPS ratio (60 / 3 = 20 FPS) ---- */
++#if OV5647_ISP_IS_FULL
++    /* ---- FPS ratio (30 / 2 = 15 FPS for 1080p->720p Full ISP over Wi-Fi) ---- */
++    ctrl = { .id = VIDEO_CID_SYNA_ISP_FPS_CTRL_RATIO, .val = 2 };
++#else
++    /* ---- FPS ratio (60 / 3 = 20 FPS for VGA ISP Lite) ---- */
+     ctrl = { .id = VIDEO_CID_SYNA_ISP_FPS_CTRL_RATIO, .val = 3 };
++#endif
+     if (video_set_ctrl(dev, &ctrl) < 0) {
+         LOG_ERR("VIDEO_CID_SYNA_ISP_FPS_CTRL_RATIO failed\n");
+         return Media_ErrorType::Media_ErrorUndefined;
+@@ -270,8 +283,36 @@
+         return Media_ErrorType::Media_ErrorUndefined;
+     }
+ 
+-    LOG_INF("ISP output: %ux%u pitch=%u total=%u\n", frameWidth_, frameHeight_,
+-                                                     alignedWidth, bufSize);
++#if OV5647_ISP_IS_FULL
++    /* Full ISP crop:
++     * - Same aspect ratio (e.g. 1920x1080 -> 1280x720): use full input so ISP
++     *   hardware scaler supersamples 1:1 non-binned 1080p down to crisp 720p.
++     * - Different aspect ratio (e.g. 1296x972 -> 1280x720): center-crop to output. */
++    const bool sameAspect = (inputWidth_ * frameHeight_) == (inputHeight_ * frameWidth_);
++    const uint32_t crop_w = sameAspect ? inputWidth_ : ((frameWidth_ <= inputWidth_) ? frameWidth_ : inputWidth_);
++    const uint32_t crop_h = sameAspect ? inputHeight_ : ((frameHeight_ <= inputHeight_) ? frameHeight_ : inputHeight_);
++    const uint32_t crop_x = ((inputWidth_ - crop_w) / 2U) & ~1U;
++    const uint32_t crop_y = ((inputHeight_ - crop_h) / 2U) & ~1U;
++    struct video_selection sel = {
++        .type   = VIDEO_BUF_TYPE_OUTPUT,
++        .target = VIDEO_SEL_TGT_CROP,
++        .rect   = {
++            .left   = crop_x,
++            .top    = crop_y,
++            .width  = crop_w,
++            .height = crop_h,
++        },
++    };
++    LOG_INF("[ISP-CROP] (%u,%u) %ux%u", crop_x, crop_y, crop_w, crop_h);
++    if (video_set_selection(dev, &sel) < 0) {
++        LOG_ERR("video_set_selection(CROP) failed\n");
++        return Media_ErrorType::Media_ErrorUndefined;
++    }
++#endif
++
++    LOG_INF("ISP (%s) output: %ux%u pitch=%u total=%u\n",
++            OV5647_ISP_IS_FULL ? "FULL" : "LITE",
++            frameWidth_, frameHeight_, alignedWidth, bufSize);
+ 
+     /* ---- Allocate & import buffers ---- */
+     for (uint8_t i = 0U; i < numBuffers_; i++) {
+@@ -350,7 +391,7 @@
+         return Media_ErrorType::Media_ErrorNone;
+     }
+ 
+-    const struct device* dev = DEVICE_DT_GET(DT_NODELABEL(isp_lite0));
++    const struct device* dev = DEVICE_DT_GET(OV5647_ISP_NODE);
+ 
+     if (dev != nullptr && device_is_ready(dev)) {
+         video_stream_stop(dev, VIDEO_BUF_TYPE_OUTPUT);
+@@ -407,7 +448,7 @@
+         return Media_ErrorType::Media_ErrorNone;
+     }
+ 
+-    const struct device* dev = DEVICE_DT_GET(DT_NODELABEL(isp_lite0));
++    const struct device* dev = DEVICE_DT_GET(OV5647_ISP_NODE);
+ 
+     if (dev == nullptr || !device_is_ready(dev)) {
+         return Media_ErrorType::Media_ErrorInvalidState;
+@@ -451,7 +492,7 @@
+     }
+ 
+     /* Start the Zephyr video stream. */
+-    const struct device* dev =DEVICE_DT_GET(DT_NODELABEL(isp_lite0));
++    const struct device* dev = DEVICE_DT_GET(OV5647_ISP_NODE);
+ 
+     if (video_stream_start(dev, VIDEO_BUF_TYPE_OUTPUT) < 0) {
+         LOG_ERR("video_stream_start failed\n");
+@@ -464,22 +505,49 @@
+ 
+     /* Mode programming sets VGA exposure to VTS(504)-4 = 500 lines.
+      * Apply the proven controls on every stream start, including redial.
+-     * DEMO exposes separate WB integer controls; Lite gains use unity=256.
++     * Lite WB gains use unity=256; Full ISP (V11) WB gains use unity=1024.
+      */
+     const struct device *sensor = DEVICE_DT_GET(DT_NODELABEL(ov5647_csi1));
++#if OV5647_ISP_IS_FULL
++    /* Full ISP HD/FHD: max line exposure + 2.0x gain (32) for bright indoor video. */
++    struct video_control gain = { .id = VIDEO_CID_ANALOGUE_GAIN, .val = 32 };
++    int tune_ret = device_is_ready(sensor) ? video_set_ctrl(sensor, &gain) : -ENODEV;
++    k_msleep(300);
++    const int32_t wb_r  = 1200;
++    const int32_t wb_gr = 1024;
++    const int32_t wb_gb = 1024;
++    const int32_t wb_b  = 1500;
++    struct video_control tuning[] = {
++        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_ENABLE, .val = 0 },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_RGAIN, .val = wb_r },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_GRGAIN, .val = wb_gr },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_GBGAIN, .val = wb_gb },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_BGAIN, .val = wb_b },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_ENABLE, .val = 1 },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_GAMMA_OUT,
++          .val = VIDEO_SYNA_ISP_PQ_GAMMA_ENCODE(true, 1) },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_2DNR,
++          .val = VIDEO_SYNA_ISP_PQ_2DNR_ENCODE(1, 16, 80) },
++    };
++#else
+     struct video_control gain = { .id = VIDEO_CID_ANALOGUE_GAIN, .val = 64 };
+     int tune_ret = device_is_ready(sensor) ? video_set_ctrl(sensor, &gain) : -ENODEV;
+     k_msleep(300);
++    const int32_t wb_r  = 384;
++    const int32_t wb_gr = 256;
++    const int32_t wb_gb = 256;
++    const int32_t wb_b  = 352;
+     struct video_control tuning[] = {
+         { .id = VIDEO_CID_SYNA_ISP_PQ_WB_ENABLE, .val = 0 },
+-        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_RGAIN, .val = 384 },
+-        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_GRGAIN, .val = 256 },
+-        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_GBGAIN, .val = 256 },
+-        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_BGAIN, .val = 352 },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_RGAIN, .val = wb_r },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_GRGAIN, .val = wb_gr },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_GBGAIN, .val = wb_gb },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_WB_BGAIN, .val = wb_b },
+         { .id = VIDEO_CID_SYNA_ISP_PQ_WB_ENABLE, .val = 1 },
+         { .id = VIDEO_CID_SYNA_ISP_PQ_GAMMA_OUT,
+           .val = VIDEO_SYNA_ISP_PQ_GAMMA_ENCODE(true, 1) },
+     };
++#endif
+     for (size_t i = 0; tune_ret == 0 && i < ARRAY_SIZE(tuning); ++i) {
+         tune_ret = video_set_ctrl(dev, &tuning[i]);
+     }
+@@ -490,7 +558,12 @@
+         (void)Source::stop();
+         return Media_ErrorType::Media_ErrorUndefined;
+     }
+-    LOG_INF("OV5647 VGA: gain=4x exposure=500 WB=384/256/256/352 gamma=1 FPS=20");
++    LOG_INF("OV5647 %s (%ux%u->%ux%u): gain=%ux WB=%d/%d/%d/%d gamma=1%s",
++            OV5647_ISP_IS_FULL ? "FULL-ISP" : "LITE-ISP",
++            inputWidth_, inputHeight_, frameWidth_, frameHeight_,
++            (unsigned int)(gain.val / 16),
++            wb_r, wb_gr, wb_gb, wb_b,
++            OV5647_ISP_IS_FULL ? " 2DNR=48/200" : "");
+     markReady();
+ 
+     LOG_INF("CameraLiteSourceComponent::start <<<\n");
+@@ -504,7 +577,7 @@
+     LOG_INF("CameraLiteSourceComponent::stop >>>\n");
+ 
+     /* Stop the Zephyr video stream. */
+-    const struct device* dev = DEVICE_DT_GET(DT_NODELABEL(isp_lite0));
++    const struct device* dev = DEVICE_DT_GET(OV5647_ISP_NODE);
+ 
+     if (dev != nullptr && device_is_ready(dev)) {
+         video_stream_stop(dev, VIDEO_BUF_TYPE_OUTPUT);
+@@ -534,7 +607,7 @@
+ 
+     if (!port) {
+         video_enqueue(
+-            DEVICE_DT_GET(DT_NODELABEL(isp_lite0)),
++            DEVICE_DT_GET(OV5647_ISP_NODE),
+             vbuf);
+         return Media_ErrorType::Media_ErrorBadParameter;
+     }
+@@ -545,7 +618,7 @@
+         LOG_ERR(
+                   "No empty output buffer\n");
+         video_enqueue(
+-            DEVICE_DT_GET(DT_NODELABEL(isp_lite0)),
++            DEVICE_DT_GET(OV5647_ISP_NODE),
+             vbuf);
+         return Media_ErrorType::Media_ErrorNone;
+     }
+@@ -593,7 +666,7 @@
+         k_mutex_unlock(&bufMapMutex_);
+         port->returnBuffer(outBuf);
+         video_enqueue(
+-            DEVICE_DT_GET(DT_NODELABEL(isp_lite0)),
++            DEVICE_DT_GET(OV5647_ISP_NODE),
+             vbuf);
+         return Media_ErrorType::Media_ErrorUndefined;
+     }
+@@ -618,7 +691,7 @@
+         k_mutex_unlock(&bufMapMutex_);
+         port->returnBuffer(outBuf);
+         video_enqueue(
+-            DEVICE_DT_GET(DT_NODELABEL(isp_lite0)),
++            DEVICE_DT_GET(OV5647_ISP_NODE),
+             vbuf);
+         return Media_ErrorType::Media_ErrorUndefined;
+     }
+@@ -636,7 +709,7 @@
+         k_mutex_unlock(&bufMapMutex_);
+         port->returnBuffer(outBuf);
+         video_enqueue(
+-            DEVICE_DT_GET(DT_NODELABEL(isp_lite0)),
++            DEVICE_DT_GET(OV5647_ISP_NODE),
+             vbuf);
+         return sendRet;
+     }
+@@ -669,7 +742,7 @@
+     vbuf->type = VIDEO_BUF_TYPE_OUTPUT;
+ 
+     int ret = video_enqueue(
+-        DEVICE_DT_GET(DT_NODELABEL(isp_lite0)),
++        DEVICE_DT_GET(OV5647_ISP_NODE),
+         vbuf);
+ 
+     if (ret != 0) {

@@ -1,0 +1,86 @@
+From: Leo Kim <leo.kim@synaptics.com>
+Subject: [PATCH 10/10] venc/udpsink: tune HD H.264 QP=26, IDR=15 (1s) and 450us UDP pacing
+
+Lower VENC_IDR_PERIOD_MIN from 30 to 15 so HD 15fps streams can use a 1.0s
+IDR interval for fast recovery, tune HD/FHD CQP initQp (26 for 720p, 28 for
+1080p) within the 128-buf Wi-Fi SDIO TX pool, and add 450us inter-packet
+pacing in UdpSink to prevent multi-packet Wi-Fi UDP burst drops (motion
+mosaic).
+
+--- a/synaptics/drivers/video/video_syna_sr2xx_venc.c
++++ b/synaptics/drivers/video/video_syna_sr2xx_venc.c
+@@ -68,7 +68,7 @@
+ 	}
+ }
+ 
+-#define VENC_IDR_PERIOD_MIN 30U
++#define VENC_IDR_PERIOD_MIN 15U
+ #define VENC_CTRL_STEP_DEFAULT 1U
+ #define VENC_RC_TRACKING_WINDOW_STEP 10U
+ 
+--- a/synaptics/subsys/media/plugins/src/VideoEncoder.cpp
++++ b/synaptics/subsys/media/plugins/src/VideoEncoder.cpp
+@@ -232,31 +232,41 @@
+         }
+         LOG_INF( "[VENC] JPEG quality set to %u\n", jpegQuality_);
+     } else {
+-        /* H.264 — set IDR period */
++        /* H.264 — set IDR period (15 frames = 1.0s at 15 FPS for HD fast recovery) */
++        const uint32_t effectiveIdr = (frameWidth_ >= 1280U) ? 15U : idrPeriod_;
+         vctrl.id  = VIDEO_CID_SYNA_VENC_IDR_PERIOD;
+-        vctrl.val = static_cast<int32_t>(idrPeriod_);
++        vctrl.val = static_cast<int32_t>(effectiveIdr);
+         if (video_set_ctrl(vencDev_, &vctrl) < 0) {
+             LOG_ERR(
+                       "[VENC] VIDEO_CID_SYNA_VENC_IDR_PERIOD(%u) failed\n",
+-                      idrPeriod_);
++                      effectiveIdr);
+             return Media_ErrorType::Media_ErrorUndefined;
+         }
+-        LOG_INF( "[VENC] H.264 IDR period set to %u\n", idrPeriod_);
++        LOG_INF( "[VENC] H.264 IDR period set to %u\n", effectiveIdr);
+ 
+-        /* Configure H.264 bitrate and QP bounds for crisp 640x480@20fps video */
++        /* Configure H.264 bitrate and QP bounds.
++         * Note: VENC default rc_mode=0 (CQP uses initQp). Keep frame bursts
++         * within SR200 Wi-Fi SDIO TX pool (128 bufs). */
++        const bool isFhd = (frameWidth_ >= 1920U);
++        const bool isHd  = (frameWidth_ >= 1280U);
++        const int32_t targetBitrate = 2000000;
++        const int32_t qpMin         = isFhd ? 22 : (isHd ? 20 : 18);
++        const int32_t qpMax         = isFhd ? 38 : (isHd ? 34 : 36);
++        const int32_t initQp        = isFhd ? 28 : (isHd ? 26 : 26);
+         vctrl.id  = VIDEO_CID_SYNA_VENC_BITRATE;
+-        vctrl.val = 2000000;
++        vctrl.val = targetBitrate;
+         (void)video_set_ctrl(vencDev_, &vctrl);
+         vctrl.id  = VIDEO_CID_SYNA_VENC_QP_MIN;
+-        vctrl.val = 18;
++        vctrl.val = qpMin;
+         (void)video_set_ctrl(vencDev_, &vctrl);
+         vctrl.id  = VIDEO_CID_SYNA_VENC_QP_MAX;
+-        vctrl.val = 36;
++        vctrl.val = qpMax;
+         (void)video_set_ctrl(vencDev_, &vctrl);
+         vctrl.id  = VIDEO_CID_SYNA_VENC_INIT_QP;
+-        vctrl.val = 26;
++        vctrl.val = initQp;
+         (void)video_set_ctrl(vencDev_, &vctrl);
+-        LOG_INF("[VENC] H.264 quality: bitrate=2000000 qp=26 [18..36]\n");
++        LOG_INF("[VENC] H.264 quality: bitrate=%d qp=%d [%d..%d]\n",
++                targetBitrate, initQp, qpMin, qpMax);
+ 
+         /* Sync driver ROI state with carry-forward metadata default. */
+         Media_ErrorType roiErr = applyRoiMetadataToDriver(currentMetadata_);
+--- a/synaptics/subsys/media/plugins/src/UdpSink.cpp
++++ b/synaptics/subsys/media/plugins/src/UdpSink.cpp
+@@ -264,6 +264,9 @@
+                     "WS7 MEDIA TX first RTP sent bytes=%u",
+                     (unsigned int)sent);
+     packetCount_++;
++    /* Pace back-to-back RTP packets (~450 us) to prevent Wi-Fi/AP burst drops
++     * on multi-packet HD IDR/motion frames. */
++    k_usleep(450);
+ 
+     frameCount_++;
+     byteCount_ += encodedSize;

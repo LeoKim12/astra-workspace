@@ -5,3 +5,6 @@
 0005-udpsink-fix-end-call-delayable-work-usage-fault.patch
 0006-rtp-packetizer-use-static-pool-to-fix-redial-oom.patch
 0007-call-ui-display-local-wifi-ip-in-ready-status.patch
+0008-isp-full-enable-ov5647-1080p-to-720p-pipeline-and-overlay.patch
+0009-ov5647-full-isp-pq-bls-off-wdr-off-ccm-wb-and-exposure.patch
+0010-venc-udpsink-hd-qp26-idr15-and-450us-udp-pacing.patch
