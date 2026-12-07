@@ -1,0 +1,24 @@
+Subject: [PATCH] sl1680: send ACCEPT\n on SR200 outbound call start
+
+When SR200 initiates an outbound call to SL1680, HostCallController replied
+with RINGING\n and started RTP locally, but never sent ACCEPT\n back to SR200,
+leaving SR200 waiting in CONNECTING state until timeout. Send ACCEPT\n once
+self.start() succeeds.
+
+diff --git a/video_call_sr200_rtp.py b/video_call_sr200_rtp.py
+--- a/video_call_sr200_rtp.py
++++ b/video_call_sr200_rtp.py
+@@ -521,7 +521,12 @@
+                         client.close()
+                         continue
+                     self.session._attach_call_socket(client, address[0])
+-                    self.start()
++                    ok, _msg = self.start()
++                    if ok:
++                        try:
++                            client.sendall(b"ACCEPT\n")
++                        except OSError:
++                            pass
+                     continue
+                 try:
+                     if command in ("STOP", "END", "HANGUP", "BYE"):

@@ -1,0 +1,75 @@
+Subject: [PATCH 3/7] media: CameraSourceLiteOV5647: fix RAW10 pitch, 20 FPS capture, and early dequeue
+
+- Compute RAW10 input pitch from video_bits_per_pixel() (640 * 10 / 8 = 800).
+- Set hardware Nth-frame capture ratio = 3 (60 / 3 = 20 FPS).
+- Enable captureStarted_ immediately after video_stream_start() so frames
+  arriving during OV5647 sensor tuning do not fill all output buffers and
+  deadlock, and call markReady() once tuning completes.
+
+diff --git a/synaptics/subsys/media/plugins/src/CameraSourceLiteOV5647.cpp b/synaptics/subsys/media/plugins/src/CameraSourceLiteOV5647.cpp
+--- a/synaptics/subsys/media/plugins/src/CameraSourceLiteOV5647.cpp
++++ b/synaptics/subsys/media/plugins/src/CameraSourceLiteOV5647.cpp
+@@ -217,7 +217,7 @@
+         return Media_ErrorType::Media_ErrorUndefined;
+     }
+ 
+-    /* ---- Continuous capture mode ---- */
++    /* ---- Hardware Nth-frame capture mode (60 / 3 = 20 FPS) ---- */
+     ctrl = { .id  = VIDEO_CID_SYNA_ISP_CAPTURE_MODE,
+              .val = VIDEO_SYNA_ISP_CAPTURE_NTH_FRAME };
+     if (video_set_ctrl(dev, &ctrl) < 0) {
+@@ -225,8 +225,8 @@
+         return Media_ErrorType::Media_ErrorUndefined;
+     }
+ 
+-    /* ---- FPS ratio (1 = every frame) ---- */
+-    ctrl = { .id = VIDEO_CID_SYNA_ISP_FPS_CTRL_RATIO, .val = 60 / CONFIG_ISP_FULL_VENC_UDP_FPS };
++    /* ---- FPS ratio (60 / 3 = 20 FPS) ---- */
++    ctrl = { .id = VIDEO_CID_SYNA_ISP_FPS_CTRL_RATIO, .val = 3 };
+     if (video_set_ctrl(dev, &ctrl) < 0) {
+         LOG_ERR("VIDEO_CID_SYNA_ISP_FPS_CTRL_RATIO failed\n");
+         return Media_ErrorType::Media_ErrorUndefined;
+@@ -240,12 +240,14 @@
+     }
+ 
+     /* ---- Input format (sensor Bayer) ---- */
++    const uint32_t in_bpp = video_bits_per_pixel(inputPixelFormat_);
++    const uint32_t in_pitch = (in_bpp > 0U) ? ((inputWidth_ * in_bpp) / 8U) : inputWidth_;
+     struct video_format in_fmt = {
+         .type        = VIDEO_BUF_TYPE_INPUT,
+         .pixelformat = inputPixelFormat_,
+         .width       = inputWidth_,
+         .height      = inputHeight_,
+-        .pitch       = inputWidth_,
++        .pitch       = in_pitch,
+     };
+     LOG_INF( "[ISP-IN] fmt=%08x %ux%u pitch=%u\n", in_fmt.pixelformat, in_fmt.width, in_fmt.height, in_fmt.pitch);
+     if (video_set_format(dev, &in_fmt) < 0) {
+@@ -455,6 +457,10 @@
+         LOG_ERR("video_stream_start failed\n");
+         return Media_ErrorType::Media_ErrorUndefined;
+     }
++
++    /* Enable capture immediately so frames arriving during sensor tuning are
++     * dequeued instead of filling all ISP output buffers and deadlocking. */
++    captureStarted_ = true;
+ 
+     /* Mode programming sets VGA exposure to VTS(504)-4 = 500 lines.
+      * Apply the proven controls on every stream start, including redial.
+@@ -479,13 +485,13 @@
+     }
+     if (tune_ret != 0) {
+         LOG_ERR("OV5647 tuning failed: %d", tune_ret);
++        captureStarted_ = false;
+         (void)video_stream_stop(dev, VIDEO_BUF_TYPE_OUTPUT);
+         (void)Source::stop();
+         return Media_ErrorType::Media_ErrorUndefined;
+     }
+-    LOG_INF("OV5647 VGA: gain=4x exposure=500 WB=384/256/256/352 gamma=1 FPS=%u",
+-            (unsigned int)CONFIG_ISP_FULL_VENC_UDP_FPS);
+-    captureStarted_ = true;
++    LOG_INF("OV5647 VGA: gain=4x exposure=500 WB=384/256/256/352 gamma=1 FPS=20");
++    markReady();
+ 
+     LOG_INF("CameraLiteSourceComponent::start <<<\n");
+ 

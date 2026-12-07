@@ -1,0 +1,80 @@
+Subject: [PATCH 4/7] media: VENC/VDEC: tune H.264 2 Mbps quality and remove per-frame UART logs
+
+- Disable VENC_ENABLE_APSRAM_DUMP (saves per-frame memcpy/cache overhead).
+- Configure H.264 bitrate = 2 Mbps, QP = 26 [18..36] for crisp 640x480@20fps.
+- Demote/remove per-frame LOG_INF calls in VideoEncoder and VideoDecoder that
+  blocked the media threads on 115200 bps UART output.
+
+diff --git a/synaptics/subsys/media/plugins/src/VideoEncoder.cpp b/synaptics/subsys/media/plugins/src/VideoEncoder.cpp
+--- a/synaptics/subsys/media/plugins/src/VideoEncoder.cpp
++++ b/synaptics/subsys/media/plugins/src/VideoEncoder.cpp
+@@ -56,7 +56,7 @@
+ 
+ /* Set to 1 to dump encoded frames to APSRAM for offline verification,
+  * 0 to disable entirely (saves memcpy + cache overhead at runtime). */
+-#define VENC_ENABLE_APSRAM_DUMP     1
++#define VENC_ENABLE_APSRAM_DUMP     0
+ 
+ static uint32_t g_vencFramesEncoded  = 0U;
+ static uint32_t g_vencFramesDumped   = 0U;
+@@ -243,6 +243,21 @@
+         }
+         LOG_INF( "[VENC] H.264 IDR period set to %u\n", idrPeriod_);
+ 
++        /* Configure H.264 bitrate and QP bounds for crisp 640x480@20fps video */
++        vctrl.id  = VIDEO_CID_SYNA_VENC_BITRATE;
++        vctrl.val = 2000000;
++        (void)video_set_ctrl(vencDev_, &vctrl);
++        vctrl.id  = VIDEO_CID_SYNA_VENC_QP_MIN;
++        vctrl.val = 18;
++        (void)video_set_ctrl(vencDev_, &vctrl);
++        vctrl.id  = VIDEO_CID_SYNA_VENC_QP_MAX;
++        vctrl.val = 36;
++        (void)video_set_ctrl(vencDev_, &vctrl);
++        vctrl.id  = VIDEO_CID_SYNA_VENC_INIT_QP;
++        vctrl.val = 26;
++        (void)video_set_ctrl(vencDev_, &vctrl);
++        LOG_INF("[VENC] H.264 quality: bitrate=2000000 qp=26 [18..36]\n");
++
+         /* Sync driver ROI state with carry-forward metadata default. */
+         Media_ErrorType roiErr = applyRoiMetadataToDriver(currentMetadata_);
+         if (roiErr != Media_ErrorType::Media_ErrorNone) {
+@@ -1038,7 +1053,7 @@
+             g_vencFpsWindowCount = 0U;
+         }
+ 
+-        LOG_INF(
++        LOG_DBG(
+                  "[VENC] Frame #%u encoded: %u bytes (idx=%u)\n",
+                  g_vencFramesEncoded,
+                  returnedOutput->bytesused,
+diff --git a/synaptics/subsys/media/plugins/src/VideoDecoder.cpp b/synaptics/subsys/media/plugins/src/VideoDecoder.cpp
+--- a/synaptics/subsys/media/plugins/src/VideoDecoder.cpp
++++ b/synaptics/subsys/media/plugins/src/VideoDecoder.cpp
+@@ -462,7 +462,7 @@
+     if (componentStarted_) {
+         process_call_count++;
+         if (process_call_count <= 10 || (now - last_log_time) >= 100) {
+-            LOG_INF("[VDEC] process() called (call#%u, alloc_done=%u)\n", process_call_count, outputBuffersAllocated_);
++            (void)process_call_count;
+             last_log_time = now;
+         }
+     }
+@@ -701,7 +701,7 @@
+         phase4_call++;
+ 
+         if (phase4_call % 50 == 0) {
+-            LOG_INF("[VDEC] PHASE 4 executed (attempt to dequeue output, in_flight=%u)\n", hwOutInFlight_.load());
++            (void)0;
+         }
+         while (hwOutInFlight_.load() < 2 && video_dequeue(vdecDev_, &hwOutBuf, K_NO_WAIT) == 0 && hwOutBuf) {
+             hardwareActive = true;
+@@ -784,7 +784,7 @@
+                 }
+ #endif
+                     fwBuf->setFilledLength(sizeof(struct sr2xx_display_frame_buffer));
+-                    LOG_INF("[VDEC] Sending decoded frame to output port (size=%u bytes)\n", fwBuf->getFilledLength());
++                    (void)fwBuf;
+                     Media_ErrorType sendErr = outPort->sendBuffer(fwBuf);
+                     if (sendErr != Media_ErrorType::Media_ErrorNone) {
+                         LOG_WRN("[VDEC] Downstream queue full, recycling output buffer idx=%u", hwOutBuf->index);

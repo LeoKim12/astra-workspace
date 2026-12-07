@@ -1,0 +1,38 @@
+Subject: [PATCH 5/7] media: UdpSink: fix End Call USAGE FAULT in delayable retry work
+
+Transition the Sink to Stopped state before calling
+k_work_cancel_delayable_sync(&retry_.work, &sync), and guard
+k_work_reschedule() with isRunning() so process() cannot re-arm retry_.work
+after UdpSinkComponent is torn down.
+
+diff --git a/synaptics/subsys/media/plugins/src/UdpSink.cpp b/synaptics/subsys/media/plugins/src/UdpSink.cpp
+--- a/synaptics/subsys/media/plugins/src/UdpSink.cpp
++++ b/synaptics/subsys/media/plugins/src/UdpSink.cpp
+@@ -182,6 +182,9 @@
+ 
+ Media_ErrorType UdpSinkComponent::stop()
+ {
++    /* Transition to Stopped first so process() cannot reschedule retry_.work
++     * after cancellation, preventing a freed k_work_delayable timer fault. */
++    Media_ErrorType err = Sink::stop();
+     struct k_work_sync sync;
+     k_work_cancel_delayable_sync(&retry_.work, &sync);
+     if (pendingBuffer_) {
+@@ -194,7 +197,7 @@
+                 frameCount_, packetCount_, byteCount_);
+     }
+ 
+-    return Sink::stop();
++    return err;
+ }
+ 
+ Media_ErrorType UdpSinkComponent::process()
+@@ -249,7 +252,7 @@
+     ssize_t sent = zsock_send(socketFd_, encodedData, encodedSize, ZSOCK_MSG_DONTWAIT);
+     if (sent < 0 || static_cast<uint32_t>(sent) != encodedSize) {
+         if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) &&
+-            ++sendAttempts_ < 32U) {
++            isRunning() && ++sendAttempts_ < 32U) {
+             pendingBuffer_ = buffer;
+             k_work_reschedule(&retry_.work, K_MSEC(1));
+             return Media_ErrorType::Media_ErrorNone;

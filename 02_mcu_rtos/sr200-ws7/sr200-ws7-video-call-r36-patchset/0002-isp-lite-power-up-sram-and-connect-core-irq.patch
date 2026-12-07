@@ -1,0 +1,34 @@
+Subject: [PATCH 2/7] video: sr2xx_isp: power up ISP Lite SRAM and connect ISP Lite core IRQ
+
+ISP Lite (device_id == 1) SRAM domains (srampwr_csirx2i0 @ 0x541370A0 and
+srampwr_isplite @ 0x541370A4) default to Shut-Down (0x1) after reset, causing
+MI DMA to write 0 bytes even while CSI1 receives frames. Power them up before
+stream_start() and connect the ISP Lite core interrupt (DT_INST_IRQN(n) - 1,
+IRQ 156) alongside the MI interrupt.
+
+diff --git a/synaptics/drivers/video/video_syna_sr2xx_isp.c b/synaptics/drivers/video/video_syna_sr2xx_isp.c
+--- a/synaptics/drivers/video/video_syna_sr2xx_isp.c
++++ b/synaptics/drivers/video/video_syna_sr2xx_isp.c
+@@ -1778,6 +1778,12 @@
+ 	}
+ 
+ 
++	/* Power up CSI RX2 IPI0 and ISP Lite SRAM domains (reset default is SD=1). */
++	if (cfg->device_id == 1U) {
++		*(volatile uint32_t *)0x541370A0UL = 0x0U;
++		*(volatile uint32_t *)0x541370A4UL = 0x0U;
++	}
++
+ 	ret = data->ops->stream_start(data->handle);
+ 	if (ret != 0) {
+ 		ret = -EIO;
+@@ -2580,6 +2586,9 @@
+ 		IRQ_CONNECT(DT_INST_IRQN(n), DT_INST_IRQ(n, priority),		\
+ 			    isr_fn, NULL, 0);					\
+ 		irq_enable(DT_INST_IRQN(n));					\
++		IRQ_CONNECT(DT_INST_IRQN(n) - 1, DT_INST_IRQ(n, priority),	\
++			    isr_fn, NULL, 0);					\
++		irq_enable(DT_INST_IRQN(n) - 1);				\
+ 	}									\
+ 									\
+ 	static struct syna_isp_data pfx##_data_##n = {				\

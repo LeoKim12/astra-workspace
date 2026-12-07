@@ -1,0 +1,7 @@
+0001-videodec-h264-fix-rx-25s-freeze-missing-break.patch
+0002-isp-lite-power-up-sram-and-connect-core-irq.patch
+0003-camera-ov5647-fix-raw10-pitch-20fps-and-early-capture.patch
+0004-venc-vdec-tune-h264-2mbps-and-remove-per-frame-logs.patch
+0005-udpsink-fix-end-call-delayable-work-usage-fault.patch
+0006-rtp-packetizer-use-static-pool-to-fix-redial-oom.patch
+0007-call-ui-display-local-wifi-ip-in-ready-status.patch

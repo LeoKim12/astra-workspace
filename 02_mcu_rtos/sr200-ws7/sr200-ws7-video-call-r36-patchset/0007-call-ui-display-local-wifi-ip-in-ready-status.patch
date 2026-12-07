@@ -1,0 +1,89 @@
+Subject: [PATCH 7/7] app: call_ui: display assigned Wi-Fi IPv4 as 'Ready: xxx.xxx.xxx.xxx'
+
+After DHCP assigns an IPv4 address, update the home screen status label via
+call_ui_set_local_ip() to show "Ready: <ipv4>" and preserve it when returning
+to the home screen after a call ends.
+
+diff --git a/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/call_ui.h b/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/call_ui.h
+--- a/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/call_ui.h
++++ b/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/call_ui.h
+@@ -29,6 +29,7 @@
+ void call_ui_set_remote_caller(const char *caller_info);
+ const char *call_ui_get_entered_url(void);
+ void call_ui_update_status(const char *message);
++void call_ui_set_local_ip(const char *ip_str);
+ 
+ void call_ui_lock(void);
+ void call_ui_unlock(void);
+diff --git a/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/call_ui.c b/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/call_ui.c
+--- a/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/call_ui.c
++++ b/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/call_ui.c
+@@ -28,6 +28,7 @@
+ #endif
+ static char caller_info_buffer[URL_BUFFER_SIZE] = {0};
+ static char status_buffer[STATUS_BUFFER_SIZE] = {0};
++static char ready_status_buffer[STATUS_BUFFER_SIZE] = "Ready";
+ 
+ static uint32_t g_screen_width = 1280;
+ static uint32_t g_screen_height = 800;
+@@ -383,7 +384,7 @@
+ #if !defined(CONFIG_SR200_VIDEO_CALL_OV5647)
+             if (url_input) lv_textarea_set_text(url_input, url_buffer);
+ #endif
+-            if (home_status_label) lv_label_set_text(home_status_label, "Status: Ready");
++            if (home_status_label) lv_label_set_text(home_status_label, ready_status_buffer);
+             break;
+         case CALL_UI_STATE_CONNECTING:
+             if (!status_screen) create_status_screen();
+@@ -436,10 +437,22 @@
+ {
+     if (message) {
+         strncpy(status_buffer, message, STATUS_BUFFER_SIZE - 1);
++        status_buffer[STATUS_BUFFER_SIZE - 1] = '\0';
+         if (home_status_label && current_state == CALL_UI_STATE_HOME) {
+             lv_label_set_text(home_status_label, status_buffer);
+         }
+     }
++}
++
++void call_ui_set_local_ip(const char *ip_str)
++{
++    if (ip_str && ip_str[0] != '\0') {
++        snprintf(ready_status_buffer, sizeof(ready_status_buffer), "Ready: %s", ip_str);
++    } else {
++        strncpy(ready_status_buffer, "Ready", sizeof(ready_status_buffer) - 1);
++        ready_status_buffer[sizeof(ready_status_buffer) - 1] = '\0';
++    }
++    call_ui_update_status(ready_status_buffer);
+ }
+ 
+ void call_ui_on_incoming_call(const char *caller_info)
+diff --git a/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/main.c b/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/main.c
+--- a/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/main.c
++++ b/synaptics/samples/media_demo_app/isp_full_venc_udp_wifi_vdec_display/src/main.c
+@@ -707,9 +707,22 @@
+ 	       CONFIG_UDP_SOURCE_LISTEN_PORT);
+ #endif
+ 	call_backend_init();
+-	syna_lvgl_hal_lock();
+-	call_ui_update_status("Ready");
+-	syna_lvgl_hal_unlock();
++	{
++		struct net_if_ipv4 *ipv4 = iface->config.ip.ipv4;
++		char ip_str[NET_IPV4_ADDR_LEN] = {0};
++		bool has_ip = ipv4 &&
++			      net_addr_ntop(AF_INET,
++					    &ipv4->unicast[0].ipv4.address.in_addr,
++					    ip_str, sizeof(ip_str));
++
++		syna_lvgl_hal_lock();
++		if (has_ip) {
++			call_ui_set_local_ip(ip_str);
++		} else {
++			call_ui_set_local_ip(NULL);
++		}
++		syna_lvgl_hal_unlock();
++	}
+ #if !defined(CONFIG_SR200_WS7_LIVE_RX_DIAG)
+ 	printk("[FDUPLEX-WIFI] TX and RX dormant until call acceptance\n");
+ #endif

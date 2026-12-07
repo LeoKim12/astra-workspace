@@ -1,0 +1,22 @@
+Subject: [PATCH 1/7] videodec: add missing break in H.264 FSM to fix 25s RX freeze
+
+In vhal_fsm_h264(), DEC_STRM_PROCESSED and DEC_NONREF_PIC_SKIPPED fell through
+without breaking out of the decode loop, causing the H.264 decoder to stall
+after ~25 seconds on live RTP streams.
+
+diff --git a/astra_sr/sr22x/drivers/videodec/fw/VCNanoUltraD_CtrlSW_V2.4.113/external/wrapper/src/g2hal_fsm_h264.c b/astra_sr/sr22x/drivers/videodec/fw/VCNanoUltraD_CtrlSW_V2.4.113/external/wrapper/src/g2hal_fsm_h264.c
+--- a/astra_sr/sr22x/drivers/videodec/fw/VCNanoUltraD_CtrlSW_V2.4.113/external/wrapper/src/g2hal_fsm_h264.c
++++ b/astra_sr/sr22x/drivers/videodec/fw/VCNanoUltraD_CtrlSW_V2.4.113/external/wrapper/src/g2hal_fsm_h264.c
+@@ -519,10 +519,12 @@
+             else if(ret == DEC_STRM_PROCESSED)
+             {
+                 xdbg("@fsm>> H264DecDecode Ret: Stream Processed\n");
++                break;
+             }
+             else if(ret == DEC_NONREF_PIC_SKIPPED)
+             {
+                 xdbg("@fsm>> H264DecDecode Ret: NonRef Picture Skipped\n");
++                break;
+             }
+ #ifdef NON_BLOCKING_INTR_WAIT
+             else if(ret == DEC_OK)

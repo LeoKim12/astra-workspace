@@ -1,0 +1,48 @@
+Subject: [PATCH 6/7] media: RtpPacketizer: use static 16x1408B pool to fix Call #2 redial OOM
+
+On redial (Call #2+), allocating 1408-byte RTP packet buffers from the heap
+failed due to fragmentation ("Buffer allocation failed: pointer is null for
+size 1408"). Back output packets with a 64-byte-aligned static 16x1408B pool
+via shareBuffer() and reset the slot index in start().
+
+diff --git a/synaptics/subsys/media/plugins/src/RtpPacketizerComponent.cpp b/synaptics/subsys/media/plugins/src/RtpPacketizerComponent.cpp
+--- a/synaptics/subsys/media/plugins/src/RtpPacketizerComponent.cpp
++++ b/synaptics/subsys/media/plugins/src/RtpPacketizerComponent.cpp
+@@ -20,6 +20,8 @@
+     }
+     return size;
+ }
++alignas(64) uint8_t s_rtpPacketStorage[16][1408];
++size_t s_rtpPacketSlot = 0U;
+ void write32(uint8_t *data, uint32_t value)
+ {
+     data[0] = value >> 24;
+@@ -57,6 +59,7 @@
+     timestampBase_ = sys_rand32_get();
+     sps_.clear();
+     pps_.clear();
++    s_rtpPacketSlot = 0U;
+     return Processor::start();
+ }
+ 
+@@ -139,10 +142,16 @@
+         Buffer *packet = output->getEmptyBuffer();
+         if (!packet && output->getAllocatedBufferCount()) { packet = output->getEmptyBufferFromAllocatedBuffers(); }
+         if (!packet) { break; }
+-        if (!packet->getData() && packet->allocate(mtu_) != Media_ErrorType::Media_ErrorNone) {
+-            output->returnBuffer(packet);
+-            releaseFrame();
+-            break;
++        if (!packet->getData()) {
++            const size_t slot = s_rtpPacketSlot;
++            if (slot < 16U) {
++                s_rtpPacketSlot = slot + 1U;
++                (void)packet->shareBuffer(s_rtpPacketStorage[slot], mtu_);
++            } else if (packet->allocate(mtu_) != Media_ErrorType::Media_ErrorNone) {
++                output->returnBuffer(packet);
++                releaseFrame();
++                break;
++            }
+         }
+         uint8_t *destination = packet->getData();
+         const Nal &nal = nals_[nalIndex_];
