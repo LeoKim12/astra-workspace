@@ -1,9 +1,9 @@
 From: Leo Kim <leo.kim@synaptics.com>
-Subject: [PATCH 10/10] venc/udpsink: tune HD H.264 QP=26, IDR=15 (1s) and 450us UDP pacing
+Subject: [PATCH 10/10] venc/udpsink: tune HD H.264 QP=26, IDR=15 (1s) and 350us UDP pacing
 
 Lower VENC_IDR_PERIOD_MIN from 30 to 15 so HD 15fps streams can use a 1.0s
 IDR interval for fast recovery, tune HD/FHD CQP initQp (26 for 720p, 28 for
-1080p) within the 128-buf Wi-Fi SDIO TX pool, and add 450us inter-packet
+1080p) within the 128-buf Wi-Fi SDIO TX pool, and add 350us inter-packet
 pacing in UdpSink to prevent multi-packet Wi-Fi UDP burst drops (motion
 mosaic).
 
@@ -78,9 +78,9 @@ mosaic).
                      "WS7 MEDIA TX first RTP sent bytes=%u",
                      (unsigned int)sent);
      packetCount_++;
-+    /* Pace back-to-back RTP packets (~450 us) to prevent Wi-Fi/AP burst drops
++    /* Pace back-to-back RTP packets (~350 us) to prevent Wi-Fi/AP burst drops
 +     * on multi-packet HD IDR/motion frames. */
-+    k_usleep(450);
++    k_usleep(350);
  
      frameCount_++;
      byteCount_ += encodedSize;

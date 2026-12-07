@@ -29,7 +29,7 @@
    - `ov5647.c`: HD/FHD 수동 노출 최대 `1350 lines` (~31 ms)
 10. `0010-venc-udpsink-hd-qp26-idr15-and-450us-udp-pacing.patch`
     - `video_syna_sr2xx_venc.c`, `VideoEncoder.cpp`: `VENC_IDR_PERIOD_MIN=15`, HD `idr_period=15` (1.0초 복구), `INIT_QP=26 [20..34]` (FHD `28 [22..38]`)
-    - `UdpSink.cpp`: 패킷당 `450 us` 페이싱으로 멀티패킷 Wi-Fi UDP 버스트 손실(움직임 모자이크) 방지
+    - `UdpSink.cpp`: 패킷당 `350 us` 페이싱으로 멀티패킷 Wi-Fi UDP 버스트 손실(움직임 모자이크) 방지
 
 ### SL1680 (`sl1680/`)
 - `sl1680/0001-sl1680-send-accept-on-sr200-outbound-call.patch`
