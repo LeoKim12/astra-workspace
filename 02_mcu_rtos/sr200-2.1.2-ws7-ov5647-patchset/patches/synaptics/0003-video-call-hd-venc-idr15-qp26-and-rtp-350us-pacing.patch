@@ -1,0 +1,87 @@
+From ba87db8fec40f6531a68c3de437f2572c2f44eab Mon Sep 17 00:00:00 2001
+From: LeoKim12 <99783181+LeoKim12@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:36:28 +0900
+Subject: [PATCH] Video call: tune HD VENC (IDR=15, QP=26) and add 350us RTP TX
+ pacing
+
+---
+ drivers/video/video_syna_sr2xx_venc.c     |  2 +-
+ subsys/media/plugins/src/RtpUdp.cpp       |  1 +
+ subsys/media/plugins/src/VideoEncoder.cpp | 30 ++++++++++++++++++++---
+ 3 files changed, 28 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/video/video_syna_sr2xx_venc.c b/drivers/video/video_syna_sr2xx_venc.c
+index f6310df..e2f7f06 100644
+--- a/drivers/video/video_syna_sr2xx_venc.c
++++ b/drivers/video/video_syna_sr2xx_venc.c
+@@ -57,7 +57,7 @@
+ #define VENC_JPEG_QUALITY_MIN 1U
+ #define VENC_DEFAULT_ROI_HIGH_QP 37U
+ #define VENC_DEFAULT_ROI_LOW_QP 16U
+-#define VENC_IDR_PERIOD_MIN 30U
++#define VENC_IDR_PERIOD_MIN 15U
+ #define VENC_CTRL_STEP_DEFAULT 1U
+ #define VENC_RC_TRACKING_WINDOW_STEP 10U
+ 
+diff --git a/subsys/media/plugins/src/RtpUdp.cpp b/subsys/media/plugins/src/RtpUdp.cpp
+index 7c67fb4..f7fc1f3 100644
+--- a/subsys/media/plugins/src/RtpUdp.cpp
++++ b/subsys/media/plugins/src/RtpUdp.cpp
+@@ -268,6 +268,7 @@ protected:
+                 accessUnitPackets++;
+                 txPackets_++;
+                 txBytes_ += bytes;
++                k_usleep(350);
+                 return true;
+             }
+             return false;
+diff --git a/subsys/media/plugins/src/VideoEncoder.cpp b/subsys/media/plugins/src/VideoEncoder.cpp
+index 2bd55d3..b3c05a4 100644
+--- a/subsys/media/plugins/src/VideoEncoder.cpp
++++ b/subsys/media/plugins/src/VideoEncoder.cpp
+@@ -419,16 +419,38 @@ Media_ErrorType VideoEncoder::initializeEncoder()
+         }
+         LOG_DBG( "[VENC] JPEG quality set to %u\n", jpegQuality_);
+     } else {
+-        /* H.264 — set IDR period */
++        /* H.264 — set IDR period (15 frames = 1.0s at 15 FPS for HD fast recovery) */
++        const uint32_t effectiveIdr = (frameWidth_ >= 1280U) ? 15U : idrPeriod_;
+         vctrl.id  = VIDEO_CID_SYNA_VENC_IDR_PERIOD;
+-        vctrl.val = static_cast<int32_t>(idrPeriod_);
++        vctrl.val = static_cast<int32_t>(effectiveIdr);
+         if (video_set_ctrl(vencDev_, &vctrl) < 0) {
+             LOG_ERR(
+                       "[VENC] VIDEO_CID_SYNA_VENC_IDR_PERIOD(%u) failed\n",
+-                      idrPeriod_);
++                      effectiveIdr);
+             return Media_ErrorType::Media_ErrorUndefined;
+         }
+-        LOG_DBG( "[VENC] H.264 IDR period set to %u\n", idrPeriod_);
++        LOG_INF( "[VENC] H.264 IDR period set to %u\n", effectiveIdr);
++
++        const bool isFhd = (frameWidth_ >= 1920U);
++        const bool isHd  = (frameWidth_ >= 1280U);
++        const int32_t targetBitrate = 2000000;
++        const int32_t qpMin         = isFhd ? 22 : (isHd ? 20 : 18);
++        const int32_t qpMax         = isFhd ? 38 : (isHd ? 34 : 36);
++        const int32_t initQp        = isFhd ? 28 : 26;
++        vctrl.id = VIDEO_CID_SYNA_VENC_BITRATE;
++        vctrl.val = targetBitrate;
++        (void)video_set_ctrl(vencDev_, &vctrl);
++        vctrl.id = VIDEO_CID_SYNA_VENC_QP_MIN;
++        vctrl.val = qpMin;
++        (void)video_set_ctrl(vencDev_, &vctrl);
++        vctrl.id = VIDEO_CID_SYNA_VENC_QP_MAX;
++        vctrl.val = qpMax;
++        (void)video_set_ctrl(vencDev_, &vctrl);
++        vctrl.id = VIDEO_CID_SYNA_VENC_INIT_QP;
++        vctrl.val = initQp;
++        (void)video_set_ctrl(vencDev_, &vctrl);
++        LOG_INF("[VENC] H.264 quality: bitrate=%d qp=%d [%d..%d]\n",
++                targetBitrate, initQp, qpMin, qpMax);
+ 
+         /* Sync driver ROI state with carry-forward metadata default. */
+         Media_ErrorType roiErr = applyRoiMetadataToDriver(currentMetadata_);
+-- 
+2.53.0
+

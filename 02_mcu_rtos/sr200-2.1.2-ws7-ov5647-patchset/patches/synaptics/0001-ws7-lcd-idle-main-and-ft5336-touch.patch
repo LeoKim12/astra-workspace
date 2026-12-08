@@ -1,0 +1,183 @@
+From 9a9cb8b0e0f48a910835ca2781a563cf4eec9347 Mon Sep 17 00:00:00 2001
+From: LeoKim12 <99783181+LeoKim12@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:00:09 +0900
+Subject: [PATCH] WS7: add 48x48 IDLE_MAIN background and FT5336 touch fixes
+
+---
+ ...57_rdk_sr257_cm85_ws_7inch_800x480.overlay |  3 +-
+ drivers/display/display_syna_sr2xx.c          | 56 ++++++++++++++++++-
+ drivers/display/panel_waveshare.c             | 14 +++++
+ .../input/input_ft5336_single_transfer.patch  |  2 +-
+ 4 files changed, 69 insertions(+), 6 deletions(-)
+
+diff --git a/boards/syna/astra_sr/sr257_rdk/sr257_rdk_sr257_cm85_ws_7inch_800x480.overlay b/boards/syna/astra_sr/sr257_rdk/sr257_rdk_sr257_cm85_ws_7inch_800x480.overlay
+index ae507c0..653594c 100644
+--- a/boards/syna/astra_sr/sr257_rdk/sr257_rdk_sr257_cm85_ws_7inch_800x480.overlay
++++ b/boards/syna/astra_sr/sr257_rdk/sr257_rdk_sr257_cm85_ws_7inch_800x480.overlay
+@@ -46,7 +46,6 @@
+ 	/delete-property/ irq-gpios;
+ 	/delete-property/ reset-gpios;
+ 	single-transfer;
+-	swapped-x-y;
+ 
+ 	status = "okay";
+ };
+@@ -55,7 +54,7 @@
+ 	compatible = "syna,lvgl-pointer-input";
+ 	input = <&touchscreen_left>;
+ 	panel = <&waveshare_panel_left>;
+-	swap-xy;
++	invert-x;
+ 	invert-y;
+ };
+ 
+diff --git a/drivers/display/display_syna_sr2xx.c b/drivers/display/display_syna_sr2xx.c
+index 51ea2be..cd4c066 100644
+--- a/drivers/display/display_syna_sr2xx.c
++++ b/drivers/display/display_syna_sr2xx.c
+@@ -25,6 +25,8 @@
+ #include <zephyr/logging/log.h>
+ #include <zephyr/pm/device.h>
+ #include <zephyr/pm/device_runtime.h>
++#include <zephyr/dt-bindings/memory-attr/memory-attr-sr2xx.h>
++#include <zephyr/mem_mgmt/mem_attr_heap.h>
+ 
+ 
+ #include "display_hal.h"
+@@ -104,6 +106,7 @@ typedef struct {
+ 	struct k_spinlock                 event_cb_lock;
+ 	uint32_t                          next_reg_handle;
+ 	enum display_pixel_format         current_pixel_format;
++	bool                              idle_main_queued;
+ #ifdef CONFIG_CLOCK_CONTROL
+ 	size_t                            clocks_enabled;
+ #endif
+@@ -854,6 +857,8 @@ int display_syna_sr2xx_write(const struct device *dev,
+ 	return 0;
+ }
+ 
++bool display_syna_sr2xx_is_idle_main_frame(const media_frame_buffer_t *frame);
++
+ int display_syna_sr2xx_recycle_frame(const struct device *dev,
+ 					    enum sr2xx_display_plane plane_id,
+ 					    struct sr2xx_display_frame_buffer **frame_buffer)
+@@ -879,9 +884,11 @@ int display_syna_sr2xx_recycle_frame(const struct device *dev,
+ 
+ 	disp_data = dev->data;
+ 
+-	ret = display_drv_recycle_frame(disp_data->ctx,
+-					(display_plane_en)plane_id,
+-					&recycled_frame);
++	do {
++		ret = display_drv_recycle_frame(disp_data->ctx,
++						(display_plane_en)plane_id,
++						&recycled_frame);
++	} while (ret == DISPLAY_OK && display_syna_sr2xx_is_idle_main_frame(recycled_frame));
+ 	if (ret != DISPLAY_OK) {
+ 		LOG_ERR("display_drv_recycle_frame failed (%d)", ret);
+ 		return display_syna_sr2xx_hal_status_to_errno(ret);
+@@ -979,6 +986,39 @@ static int display_syna_sr2xx_sram_power_off(const struct device *dev)
+ 	return 0;
+ }
+ 
++#define WS7_IDLE_MAIN_SIZE   48U
++#define WS7_IDLE_MAIN_STRIDE (WS7_IDLE_MAIN_SIZE * 3U)
++
++static media_frame_buffer_t ws7_idle_main_frame;
++
++bool display_syna_sr2xx_is_idle_main_frame(const media_frame_buffer_t *frame)
++{
++	return frame == &ws7_idle_main_frame;
++}
++
++static int display_syna_sr2xx_queue_idle_main(display_syna_sr2xx_data_t *data)
++{
++	if (ws7_idle_main_frame.frame.luma_addr == 0U) {
++		const size_t size = WS7_IDLE_MAIN_STRIDE * WS7_IDLE_MAIN_SIZE;
++		void *pixels = mem_attr_heap_aligned_alloc(DT_MEM_SW_APSRAM | DT_MEM_SW_NONCACHED,
++							   64U, size);
++		if (pixels == NULL) {
++			return -ENOMEM;
++		}
++		memset(pixels, 0, size);
++		ws7_idle_main_frame.frame.format = VIDEO_PIXEL_FORMAT_RGB888;
++		ws7_idle_main_frame.frame.luma_addr = (uintptr_t)pixels;
++		ws7_idle_main_frame.frame.stride_luma = WS7_IDLE_MAIN_STRIDE;
++		ws7_idle_main_frame.frame.width = WS7_IDLE_MAIN_SIZE;
++		ws7_idle_main_frame.frame.height = WS7_IDLE_MAIN_SIZE;
++		ws7_idle_main_frame.frame.content_width = WS7_IDLE_MAIN_SIZE;
++		ws7_idle_main_frame.frame.content_height = WS7_IDLE_MAIN_SIZE;
++	}
++
++	return display_syna_sr2xx_hal_status_to_errno(
++		display_drv_queue_frame(data->ctx, DISPLAY_PLANE_VIDEO, &ws7_idle_main_frame));
++}
++
+ static int display_syna_sr2xx_resume_display(const struct device *dev)
+ {
+ 	const display_syna_sr2xx_config_t *disp_config = dev->config;
+@@ -986,6 +1026,15 @@ static int display_syna_sr2xx_resume_display(const struct device *dev)
+ 	display_status_en          ret;
+ 	int panel_ret;
+ 
++	if (!disp_data->idle_main_queued) {
++		int idle_ret = display_syna_sr2xx_queue_idle_main(disp_data);
++		if (idle_ret != 0) {
++			LOG_ERR("WS7 idle MAIN queue failed (%d)", idle_ret);
++			return idle_ret;
++		}
++		disp_data->idle_main_queued = true;
++	}
++
+ 	ret = display_drv_start(disp_data->ctx);
+ 	if (ret != DISPLAY_OK) {
+ 		LOG_ERR("display_drv_start failed (%d)\n", ret);
+@@ -1035,6 +1084,7 @@ static int display_syna_sr2xx_suspend_display(const struct device *dev)
+ 		return display_syna_sr2xx_hal_status_to_errno(ret);
+ 	}
+ 
++	disp_data->idle_main_queued = false;
+ 	/* Reset software-owned frame tracking while display path is stopped. */
+ 	display_syna_sr2xx_reset_frame_tracking(disp_data);
+ 
+diff --git a/drivers/display/panel_waveshare.c b/drivers/display/panel_waveshare.c
+index d94635c..f41dfca 100644
+--- a/drivers/display/panel_waveshare.c
++++ b/drivers/display/panel_waveshare.c
+@@ -186,6 +186,20 @@ static int waveshare_7inch_panel_support_init(const struct waveshare_panel_confi
+ 		k_usleep(WAVESHARE_PANEL_I2C_DELAY_US);
+ 	}
+ 
++	/* Release WS7 touch RESET_N on panel MCU PORTC (reg 0x83 bit 1) if held low. */
++	uint8_t panel_id = 0U;
++	uint8_t port_c = 0U;
++	if (i2c_reg_read_byte_dt(&cfg->i2c, 0x80U, &panel_id) == 0 &&
++	    (panel_id == 0xc3U || panel_id == 0xdeU) &&
++	    i2c_reg_read_byte_dt(&cfg->i2c, 0x83U, &port_c) == 0 &&
++	    (port_c & BIT(1)) == 0U) {
++		if (waveshare_panel_write_reg(cfg, 0x83U, port_c | BIT(1)) == 0) {
++			LOG_INF("WS7 touch: released RESET_N via panel MCU 0x%02x (PORTC 0x%02x -> 0x%02x)",
++				panel_id, port_c, (uint8_t)(port_c | BIT(1)));
++			k_msleep(100U);
++		}
++	}
++
+ 	return 0;
+ }
+ 
+diff --git a/patches/input/input_ft5336_single_transfer.patch b/patches/input/input_ft5336_single_transfer.patch
+index 54fc008..5aaa615 100644
+--- a/patches/input/input_ft5336_single_transfer.patch
++++ b/patches/input/input_ft5336_single_transfer.patch
+@@ -32,7 +32,7 @@ index 4edd008a12e..37055ab9b62 100644
+  	int r;
+  	uint8_t points;
+  	uint8_t coords[4U];
+-+	uint8_t regs[63U];
+++	uint8_t regs[9U];
+  	uint16_t row, col;
+  	bool pressed;
+  
+-- 
+2.53.0
+

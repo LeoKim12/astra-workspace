@@ -1,0 +1,215 @@
+--- /home/leo-kim/astra-workspace/02_mcu_rtos/zephyr-sr200-2.1.2/synaptics/samples/media_demo_app/rtp_video_call/tools/rtp_video_call.py	2026-12-01 06:06:54.000000000 +0900
++++ /home/leo-kim/astra-workspace/02_mcu_rtos/zephyr-sr200-2.1.2/rtp_video_call_ws7.py	2026-12-08 16:31:27.817785910 +0900
+@@ -322,7 +322,7 @@
+         "v4l2src",
+         f"device={device}",
+         "!",
+-        "video/x-raw,format=NV12,"
++        "video/x-raw,"
+         f"width={width},height={height},framerate={fps}/1",
+         "!",
+         "videoconvert",
+@@ -339,11 +339,10 @@
+         "v4l2h264enc",
+         "output-io-mode=mmap",
+         "capture-io-mode=mmap",
+-        f"extra-controls=controls,video_gop_size=5,video_bitrate={bitrate},"
+-        "video_bitrate_mode=1",
++        f"extra-controls=controls,h264_profile=0,video_gop_size=15,video_bitrate={bitrate},"
++        "video_bitrate_mode=1,generate_access_unit_delimiters=0",
+         "!",
+         "h264parse",
+-        "config-interval=-1",
+         "!",
+         "video/x-h264,stream-format=byte-stream,alignment=au",
+         "!",
+@@ -366,14 +365,14 @@
+                                   bitrate: int = 2_000_000) -> str:
+     return (
+     f"v4l2src device={shlex.quote(str(device))} ! "
+-        f"video/x-raw,format=NV12,width={width},height={height},framerate={fps}/1 ! "
++        f"video/x-raw,width={width},height={height},framerate={fps}/1 ! "
+         "tee name=camera_tee "
+         "camera_tee. ! queue max-size-buffers=2 leaky=downstream ! "
+         "videoconvert ! videoscale ! "
+         f"video/x-raw,format=I420,width={width},height={height},framerate={fps}/1 ! "
+         "v4l2h264enc output-io-mode=mmap capture-io-mode=mmap "
+-        f"extra-controls=controls,video_gop_size=5,video_bitrate={bitrate},"
+-        "video_bitrate_mode=1 ! h264parse config-interval=-1 ! "
++        f"extra-controls=controls,h264_profile=0,video_gop_size=15,video_bitrate={bitrate},"
++        "video_bitrate_mode=1,generate_access_unit_delimiters=0 ! h264parse ! "
+         "video/x-h264,stream-format=byte-stream,alignment=au ! "
+         "rtph264pay pt=96 mtu=1200 config-interval=-1 aggregate-mode=none ! "
+         f"udpsink host={shlex.quote(str(board_ip))} port={board_port} sync=false async=false "
+@@ -401,35 +400,37 @@
+     app = QApplication(sys.argv)
+     window = QWidget()
+     window.setWindowTitle("Synaptics Video Call")
+-    window.resize(1280, 720)
++    window.resize(800, 420)
+     window.setStyleSheet(
+         "QWidget { background: #f4f2eb; color: #1f2937; }"
+         "QPushButton { background: #0056a8; color: white; border: 0;"
+-        " border-radius: 6px; padding: 10px 18px; font-weight: bold; }"
++        " border-radius: 5px; padding: 4px 8px; font-weight: bold; font-size: 12px; }"
+         "QPushButton:disabled { background: #9ca3af; }"
+-        "QLineEdit { background: white; padding: 8px; }"
++        "QLineEdit { background: white; padding: 3px 6px; }"
+     )
+     layout = QVBoxLayout(window)
++    layout.setContentsMargins(6, 4, 6, 4)
++    layout.setSpacing(4)
+     header = QGridLayout()
+     brand = QHBoxLayout()
+     logo_path = Path(__file__).with_name("synaptics_logo.png")
+     if logo_path.is_file():
+         logo = QLabel()
+         logo.setPixmap(QPixmap(str(logo_path)).scaledToHeight(
+-            32, Qt.TransformationMode.SmoothTransformation,
++            20, Qt.TransformationMode.SmoothTransformation,
+         ))
+         brand.addWidget(logo)
+     title = QLabel("Video Call")
+-    title.setFixedHeight(32)
++    title.setFixedHeight(20)
+     title.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+-    title.setStyleSheet("color: #075aa8; font-size: 18px; font-weight: bold;")
++    title.setStyleSheet("color: #075aa8; font-size: 14px; font-weight: bold;")
+     brand.addWidget(title)
+     addresses = QLabel(local_interface_addresses())
+     addresses.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+-    addresses.setStyleSheet("color: #4b5563; font-size: 12px;")
++    addresses.setStyleSheet("color: #4b5563; font-size: 11px;")
+     camera_button = QPushButton("Camera device")
+-    camera_button.setFixedWidth(180)
+-    header_actions = QVBoxLayout()
++    camera_button.setFixedWidth(130)
++    header_actions = QHBoxLayout()
+     header_actions.setAlignment(Qt.AlignmentFlag.AlignRight)
+     header_actions.addWidget(addresses)
+     header_actions.addWidget(camera_button)
+@@ -445,7 +446,7 @@
+     camera_input.setReadOnly(True)
+ 
+     video_surface = QWidget()
+-    video_surface.setMinimumSize(640, 360)
++    video_surface.setMinimumSize(320, 180)
+     video_surface.setStyleSheet("background: #0f172a; border-radius: 10px;")
+     video_layout = QGridLayout(video_surface)
+     video_layout.setContentsMargins(0, 0, 0, 0)
+@@ -479,7 +480,7 @@
+             super().mouseReleaseEvent(event)
+ 
+     self_view = DraggableLabel(video_surface)
+-    self_view.setFixedSize(320, 180)
++    self_view.setFixedSize(160, 96)
+     self_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+     self_view.setStyleSheet("background: #111827; color: #cbd5e1; border: 0;")
+     self_view.setVisible(self_view_enabled)
+@@ -497,8 +498,8 @@
+     chat_panel.setWindowFlags(Qt.WindowType.Widget)
+     chat_panel.setWindowModality(Qt.WindowModality.ApplicationModal)
+     chat_panel.setModal(True)
+-    chat_panel.setFixedWidth(420)
+-    chat_panel.setMinimumHeight(420)
++    chat_panel.setFixedWidth(300)
++    chat_panel.setMinimumHeight(340)
+     chat_layout = QVBoxLayout(chat_panel)
+     chat_log = QTextEdit()
+     chat_log.setReadOnly(True)
+@@ -520,14 +521,14 @@
+     dialpad_button = QPushButton("Dialpad")
+     chat_button = QPushButton("Chat")
+     chat_button.setEnabled(False)
+-    chat_button.setFixedWidth(130)
+-    start_button.setFixedWidth(130)
+-    stop_button.setFixedWidth(130)
+-    dialpad_button.setFixedWidth(130)
++    chat_button.setFixedWidth(95)
++    start_button.setFixedWidth(110)
++    stop_button.setFixedWidth(105)
++    dialpad_button.setFixedWidth(105)
+     def set_call_button_style(button, color: str) -> None:
+         button.setStyleSheet(
+             f"QPushButton {{ background: {color}; color: white; border: 0;"
+-            " border-radius: 6px; padding: 10px 18px; font-weight: bold; }"
++            " border-radius: 5px; padding: 4px 8px; font-weight: bold; font-size: 12px; }"
+             "QPushButton:disabled { background: #9ca3af; }"
+         )
+ 
+@@ -541,18 +542,15 @@
+     buttons.addWidget(dialpad_button)
+     buttons.addWidget(stop_button)
+     buttons.addWidget(chat_button)
+-    buttons.addStretch()
+-    layout.addLayout(buttons)
+-    footer = QHBoxLayout()
+-    footer.addStretch()
+     exit_button = QPushButton("Exit")
+-    exit_button.setFixedWidth(100)
++    exit_button.setFixedWidth(80)
+     exit_button.setStyleSheet(
+-        "QPushButton { background: #b42318; color: white; }"
++        "QPushButton { background: #b42318; color: white; padding: 6px 10px; font-weight: bold; font-size: 13px; }"
+         "QPushButton:hover { background: #8f1d14; }"
+     )
+-    footer.addWidget(exit_button)
+-    layout.addLayout(footer)
++    buttons.addWidget(exit_button)
++    buttons.addStretch()
++    layout.addLayout(buttons)
+ 
+     tx_gst_pipeline = None
+     self_sink = None
+@@ -1180,12 +1178,12 @@
+         for index, digit in enumerate(("1", "2", "3", "4", "5", "6",
+                                        "7", "8", "9", "0", ".")):
+             key = QPushButton(digit)
+-            key.setMinimumHeight(48)
++            key.setMinimumHeight(34)
+             key.clicked.connect(lambda _checked=False, value=digit:
+                                 number_input.insert(value))
+             keypad.addWidget(key, index // 3, index % 3)
+         backspace = QPushButton("Backspace")
+-        backspace.setMinimumHeight(48)
++        backspace.setMinimumHeight(34)
+         backspace.clicked.connect(number_input.backspace)
+         keypad.addWidget(backspace, 3, 2)
+         dialog_layout.addLayout(keypad)
+@@ -1268,7 +1266,7 @@
+         dialog.setWindowTitle("Select camera device")
+         dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+         dialog.setModal(True)
+-        dialog.setMinimumSize(620, 480)
++        dialog.setMinimumSize(540, 380)
+         dialog_layout = QVBoxLayout(dialog)
+         output = QTextEdit()
+         output.setReadOnly(True)
+@@ -1449,7 +1447,7 @@
+         queue_action(lambda: register_board(board_ip), board_connected)
+     else:
+         queue_action(lambda: discover_board(args.discovery_port, 3, args.control_port), discovered)
+-    window.show()
++    window.showFullScreen()
+     QTimer.singleShot(
+         0,
+         lambda: self_view.move(
+@@ -1467,14 +1465,14 @@
+                         help="Board IPv4 address used for host TX; discovered if omitted")
+     parser.add_argument("--camera",
+                         help="Host V4L2 camera device")
+-    parser.add_argument("--width", type=int, default=1280,
++    parser.add_argument("--width", type=int, default=640,
+                         help="Encoded video width (default: 1280)")
+-    parser.add_argument("--height", type=int, default=720,
++    parser.add_argument("--height", type=int, default=480,
+                         help="Encoded video height (default: 720)")
+     parser.add_argument("--fps", type=int, default=15,
+                         help="Encoded video frame rate (default: 15)")
+-    parser.add_argument("--bitrate", type=int, default=2_000_000,
+-                        help="Host TX bitrate in bits/s, CBR (default: 2000000)")
++    parser.add_argument("--bitrate", type=int, default=500_000,
++                        help="Host TX bitrate in bits/s, CBR (default: 500000)")
+     parser.add_argument("--host-rx-port", type=int, default=5001,
+                         help="Port receiving board RTP TX (default: 5001)")
+     parser.add_argument("--board-rx-port", type=int, default=5000,

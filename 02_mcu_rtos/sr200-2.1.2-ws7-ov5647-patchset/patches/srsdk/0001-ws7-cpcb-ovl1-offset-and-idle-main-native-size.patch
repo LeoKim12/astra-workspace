@@ -1,0 +1,68 @@
+From 1e446a32822d23a488c381297a1ed61eb49ad587 Mon Sep 17 00:00:00 2001
+From: LeoKim12 <99783181+LeoKim12@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:00:09 +0900
+Subject: [PATCH] WS7: fix CPCB OVL1 offset and keep 48x48 IDLE_MAIN native
+ size
+
+---
+ drivers/display/client/gfxss_client.c | 14 ++++++++++++++
+ drivers/display/cpcb/gfxss_cpcb.c     |  4 ++--
+ 2 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/display/client/gfxss_client.c b/drivers/display/client/gfxss_client.c
+index ca686ce..c82081d 100644
+--- a/drivers/display/client/gfxss_client.c
++++ b/drivers/display/client/gfxss_client.c
+@@ -52,6 +52,12 @@
+ *                              Function Prototypes
+ *******************************************************************************/
+ 
++__attribute__((weak)) bool display_syna_sr2xx_is_idle_main_frame(const media_frame_buffer_t *frame)
++{
++    (void)frame;
++    return false;
++}
++
+ static void configure_read_client(gfxss_device_t *dev, media_frame_buffer_t *pinfo);
+ static void gfxss_client_start2DDMA(gfxss_device_t *dev, display_plane_en planeID,
+                                     media_frame_buffer_t *pinfo, const gfxss_pipe_geometry_t *geo);
+@@ -309,6 +315,10 @@ void gfxss_plane_setup(gfxss_device_t *dev, display_plane_en planeID, media_fram
+                     params.aspect_ratio = true;
+                     params.out_width    = plane->dst_window.width;
+                     params.out_height   = plane->dst_window.height;
++                    if (display_syna_sr2xx_is_idle_main_frame(pinfo)) {
++                        params.out_width  = pinfo->frame.content_width;
++                        params.out_height = pinfo->frame.content_height;
++                    }
+                     params.use_mfah     = (dev->display.display_mode == DISPLAY_MODE_BINO_DISPARITY) ? true : false;
+                 }
+ 
+@@ -938,6 +948,10 @@ void gfxss_plane_config(gfxss_device_t *dev, display_plane_en planeID, media_fra
+         params.aspect_ratio = true;
+         params.out_width    = plane->dst_window.width;
+         params.out_height   = plane->dst_window.height;
++        if (display_syna_sr2xx_is_idle_main_frame(pinfo)) {
++            params.out_width  = pinfo->frame.content_width;
++            params.out_height = pinfo->frame.content_height;
++        }
+         params.use_mfah     = (dev->display.display_mode == DISPLAY_MODE_BINO_DISPARITY) ? true : false;
+     }
+     gfxss_plane_compute_geometry(pinfo, dev->display_width, dev->display_height,
+diff --git a/drivers/display/cpcb/gfxss_cpcb.c b/drivers/display/cpcb/gfxss_cpcb.c
+index 056e34a..e079e35 100644
+--- a/drivers/display/cpcb/gfxss_cpcb.c
++++ b/drivers/display/cpcb/gfxss_cpcb.c
+@@ -69,8 +69,8 @@ void gfxss_cpcb_init(gfxss_device_t *device, display_config_t *config)
+ 
+     /* OVL initialization */
+     gfxss_cpcb_gfx_perpixel_alpha_en(device, 0); //disable per-pixel alpha
+-    BCMBUF_Write(device->pBcmBuf, reg_addr + RA_OVL_CTRL, 0x02); /* Overlay in RGB domain */
+-    BCMBUF_Write(device->pBcmBuf, reg_addr + RA_OVL_ALP_UD, 0xFFFFFF); /* User-defined alpha value */
++    BCMBUF_Write(device->pBcmBuf, (reg_addr + RA_CPCB0_OVL1) + RA_OVL_CTRL, 0x02); /* Overlay in RGB domain */
++    BCMBUF_Write(device->pBcmBuf, (reg_addr + RA_CPCB0_OVL1) + RA_OVL_ALP_UD, 0xFFFFFF); /* User-defined alpha value */
+ }
+ 
+ /**
+-- 
+2.53.0
+

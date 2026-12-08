@@ -1,0 +1,911 @@
+From ae82fa20940fd51c979b02de92bd04458afed5c1 Mon Sep 17 00:00:00 2001
+From: LeoKim12 <99783181+LeoKim12@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:36:28 +0900
+Subject: [PATCH] OV5647: add CSI1 driver and 1080p->720p Full ISP PQ tuning
+
+---
+ drivers/video/CMakeLists.txt                  |   1 +
+ drivers/video/Kconfig.syna_sr2xx              |   8 +
+ drivers/video/ov5647.c                        | 302 ++++++++++++++
+ drivers/video/ov5647_regs.h                   | 373 ++++++++++++++++++
+ dts/bindings/video/ovti,ov5647.yaml           |  25 ++
+ .../sr257_rdk_sr257_cm85_ov5647_csi1.overlay  |  33 ++
+ .../pipelines/include/isp_full_soc_config.h   |  24 +-
+ subsys/media/plugins/src/CameraSourceFull.cpp |  36 ++
+ 8 files changed, 800 insertions(+), 2 deletions(-)
+ create mode 100644 drivers/video/ov5647.c
+ create mode 100644 drivers/video/ov5647_regs.h
+ create mode 100644 dts/bindings/video/ovti,ov5647.yaml
+ create mode 100644 samples/media_demo_app/rtp_video_call/boards/sr257_rdk_sr257_cm85_ov5647_csi1.overlay
+
+diff --git a/drivers/video/CMakeLists.txt b/drivers/video/CMakeLists.txt
+index 10d2856..fd6277f 100644
+--- a/drivers/video/CMakeLists.txt
++++ b/drivers/video/CMakeLists.txt
+@@ -10,6 +10,7 @@ zephyr_library()
+ # zephyr-keep-sorted-start
+ zephyr_library_sources_ifdef(CONFIG_VIDEO_SYNA_CSI_OUT   video_syna_sr2xx_csiout.c)
+ zephyr_library_sources_ifdef(CONFIG_VIDEO_OV02C10       ov02c10.c)
++zephyr_library_sources_ifdef(CONFIG_VIDEO_OV5647        ov5647.c)
+ zephyr_library_sources_ifdef(CONFIG_VIDEO_IMX415        imx415.c)
+ zephyr_library_sources_ifdef(CONFIG_VIDEO_IMX681       imx681.c)
+ zephyr_library_sources_ifdef(CONFIG_VIDEO_SYNA_SR2XX_VENC video_syna_sr2xx_venc.c)
+diff --git a/drivers/video/Kconfig.syna_sr2xx b/drivers/video/Kconfig.syna_sr2xx
+index 0ee0373..2521a9a 100644
+--- a/drivers/video/Kconfig.syna_sr2xx
++++ b/drivers/video/Kconfig.syna_sr2xx
+@@ -94,3 +94,11 @@ config VIDEO_SYNA_DEWARP
+ 	  engine on SR2xx. Exposes the dewarp path as a standard Zephyr video
+ 	  device (set_format / enqueue / dequeue / set_ctrl).
+ 	  Requires the dewarp HAL (dw_hal) to be built from source.
++
++config VIDEO_OV5647
++	bool "OmniVision OV5647 CSI-2 camera sensor"
++	default y
++	depends on DT_HAS_OVTI_OV5647_ENABLED
++	depends on I2C && GPIO
++	help
++	  Enable driver for OmniVision OV5647 MIPI CSI-2 camera sensor.
+diff --git a/drivers/video/ov5647.c b/drivers/video/ov5647.c
+new file mode 100644
+index 0000000..f5b63ce
+--- /dev/null
++++ b/drivers/video/ov5647.c
+@@ -0,0 +1,302 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ * OV5647 Zephyr sensor driver for the Synaptics CSI/ISP video pipeline.
++ * Mode data and sequencing reference Linux v6.12 ov5647.c; see REFERENCES.md.
++ */
++#define DT_DRV_COMPAT ovti_ov5647
++#include <errno.h>
++#include <zephyr/device.h>
++#include <zephyr/kernel.h>
++#include <zephyr/drivers/gpio.h>
++#include <zephyr/drivers/i2c.h>
++#include <zephyr/drivers/pinctrl.h>
++#include <zephyr/drivers/video.h>
++#include <zephyr/drivers/video-controls.h>
++#include <zephyr/drivers/video/video_syna_sr2xx.h>
++#include <zephyr/logging/log.h>
++#include <zephyr/sys/util.h>
++#include "video_ctrls.h"
++#include "video_device.h"
++
++LOG_MODULE_REGISTER(video_ov5647, CONFIG_VIDEO_LOG_LEVEL);
++struct ov5647_reg { uint16_t addr; uint8_t data; };
++#include "ov5647_regs.h"
++struct ov5647_mode {
++	uint16_t width, height, hts, vts;
++	uint32_t pixel_rate, fps;
++	const struct ov5647_reg *regs;
++	size_t count;
++};
++#define MODE(w,h,ht,vt,rate,f,table) \
++	{w,h,ht,vt,rate,f,table,ARRAY_SIZE(table)}
++static const struct ov5647_mode modes[] = {
++	MODE(640,480,1852,0x1f8,55000000,60,ov5647_640x480_regs),
++	MODE(1296,972,1896,0x59b,81666700,30,ov5647_2x2binned_regs),
++	MODE(1920,1080,2416,0x450,81666700,30,ov5647_1080p30_regs),
++	MODE(2592,1944,2844,0x7b0,87500000,15,ov5647_2592x1944_regs),
++};
++#define CAP(w,h) { .pixelformat=VIDEO_PIX_FMT_SBGGR10P, \
++	.width_min=w,.width_max=w,.height_min=h,.height_max=h }
++static const struct video_format_cap formats[] = {
++	CAP(640,480), CAP(1296,972), CAP(1920,1080), CAP(2592,1944), {0}
++};
++static const char *const test_patterns[] = {"Disabled", "Color bars", NULL};
++struct ov5647_config {
++	struct i2c_dt_spec i2c;
++	struct gpio_dt_spec enable, pwdn, reset;
++	const struct pinctrl_dev_config *pinctrl;
++	uint32_t xclk;
++	bool noncontinuous;
++};
++struct ov5647_data {
++	struct video_ctrl pixel_rate, lanes, gain, pattern;
++	struct k_mutex lock;
++	struct video_format fmt;
++	const struct ov5647_mode *mode;
++	bool streaming;
++};
++static int wr(const struct device *dev, uint16_t reg, uint8_t value)
++{
++	const struct ov5647_config *c = dev->config;
++	uint8_t data[] = {reg >> 8, reg & 0xff, value};
++	int ret = i2c_write_dt(&c->i2c, data, sizeof(data));
++	if (ret) { LOG_ERR("write 0x%04x failed: %d", reg, ret); }
++	return ret;
++}
++static int rd(const struct device *dev, uint16_t reg, uint8_t *value)
++{
++	const struct ov5647_config *c = dev->config;
++	uint8_t addr[] = {reg >> 8, reg & 0xff};
++	return i2c_write_read_dt(&c->i2c, addr, sizeof(addr), value, 1);
++}
++static int wr16(const struct device *dev, uint16_t reg, uint16_t value)
++{
++	int ret = wr(dev, reg, value >> 8);
++	return ret ? ret : wr(dev, reg + 1, value & 0xff);
++}
++/* Leave lanes in LP-11 so the receiver can configure before stream-on. */
++static int standby(const struct device *dev)
++{
++	int ret = wr(dev, 0x4800, 0x25);
++	if (!ret) { ret = wr(dev, 0x4202, 0x0f); }
++	if (!ret) { ret = wr(dev, 0x300d, 0x01); }
++	if (!ret) { ret = wr(dev, 0x0100, 0x00); }
++	return ret;
++}
++static int gpio_setup(const struct gpio_dt_spec *g, gpio_flags_t flags)
++{
++	if (!g->port) { return 0; }
++	if (!gpio_is_ready_dt(g)) { return -ENODEV; }
++	return gpio_pin_configure_dt(g, flags);
++}
++static int apply_mode(const struct device *dev)
++{
++	struct ov5647_data *d = dev->data;
++	const struct ov5647_config *c = dev->config;
++	int ret;
++	uint8_t vc;
++	for (size_t i = 0; i < d->mode->count; i++) {
++		const struct ov5647_reg *r = &d->mode->regs[i];
++		/* Linux tables start streaming; defer that until controls are applied. */
++		if (r->addr == 0x0100 && r->data == 1) { continue; }
++		ret = wr(dev, r->addr, r->data);
++		if (ret) { return ret; }
++		if (r->addr == 0x0103 && r->data == 1) { k_msleep(5); }
++	}
++	ret = wr16(dev, 0x380e, d->mode->vts);
++	if (ret) { return ret; }
++	/* Manual exposure in line units: 1350 lines for HD modes (~31 ms @ 30fps, VTS=1435). */
++	uint32_t exposure = (d->mode->width > 640U)
++			    ? MIN(1350U, (uint32_t)d->mode->vts - 4U)
++			    : MIN(1000U, (uint32_t)d->mode->vts - 4U);
++	if ((ret = wr(dev, 0x3503, 0x03)) ||
++	    (ret = wr(dev, 0x3500, (exposure >> 12) & 0x0f)) ||
++	    (ret = wr(dev, 0x3501, (exposure >> 4) & 0xff)) ||
++	    (ret = wr(dev, 0x3502, (exposure & 0xf) << 4)) ||
++	    (ret = wr16(dev, 0x350a, d->gain.val)) ||
++	    (ret = wr(dev, 0x5001, 0x00)) ||
++	    (ret = wr(dev, 0x503d, d->pattern.val ? 0x80 : 0x00))) {
++		return ret;
++	}
++	ret = rd(dev, 0x4814, &vc);
++	if (!ret) { ret = wr(dev, 0x4814, vc & ~0xc0); }
++	if (!ret) { ret = wr(dev, 0x0100, 0x01); }
++	if (!ret) { ret = wr(dev, 0x4800, c->noncontinuous ? 0x34 : 0x04); }
++	if (!ret) { ret = wr(dev, 0x4202, 0x00); }
++	if (!ret) { ret = wr(dev, 0x300d, 0x00); }
++	return ret;
++}
++static int set_fmt(const struct device *dev, struct video_format *fmt)
++{
++	struct ov5647_data *d = dev->data;
++	if (!fmt || fmt->type != VIDEO_BUF_TYPE_OUTPUT) { return -EINVAL; }
++	if (fmt->pixelformat != VIDEO_PIX_FMT_SBGGR10P) { return -ENOTSUP; }
++	const struct ov5647_mode *m = NULL;
++	for (size_t i = 0; i < ARRAY_SIZE(modes); i++) {
++		if (modes[i].width == fmt->width && modes[i].height == fmt->height) {
++			m = &modes[i]; break;
++		}
++	}
++	if (!m) { return -ENOTSUP; }
++	k_mutex_lock(&d->lock, K_FOREVER);
++	if (d->streaming) { k_mutex_unlock(&d->lock); return -EBUSY; }
++	/* This sensor produces CSI packets, not application memory buffers.
++	 * Preserve the receiver's pitch convention rather than inventing a DMA layout. */
++	d->fmt = *fmt;
++	d->mode = m;
++	d->pixel_rate.val64 = m->pixel_rate;
++	LOG_INF("selected %ux%u BGGR10 CSI, 2 lanes, pixel_rate=%u", m->width,
++		m->height, m->pixel_rate);
++	k_mutex_unlock(&d->lock);
++	return 0;
++}
++static int get_fmt(const struct device *dev, struct video_format *fmt)
++{
++	struct ov5647_data *d = dev->data;
++	if (!fmt) { return -EINVAL; }
++	k_mutex_lock(&d->lock, K_FOREVER); *fmt = d->fmt; k_mutex_unlock(&d->lock);
++	return 0;
++}
++static int get_caps(const struct device *dev, struct video_caps *caps)
++{
++	ARG_UNUSED(dev);
++	if (!caps || caps->type != VIDEO_BUF_TYPE_OUTPUT) { return -EINVAL; }
++	caps->format_caps = formats;
++	caps->min_vbuf_count = 0;
++	return 0;
++}
++static int set_stream(const struct device *dev, bool enable, enum video_buf_type type)
++{
++	struct ov5647_data *d = dev->data;
++	int ret = 0;
++	if (type != VIDEO_BUF_TYPE_OUTPUT) { return -ENOTSUP; }
++	k_mutex_lock(&d->lock, K_FOREVER);
++	if (enable != d->streaming) {
++		ret = enable ? apply_mode(dev) : standby(dev);
++		if (!ret) { d->streaming = enable; }
++		else if (enable) { (void)standby(dev); }
++	}
++	if (!ret) { LOG_INF("stream %s", enable ? "ON" : "OFF"); }
++	k_mutex_unlock(&d->lock);
++	return ret;
++}
++static int get_interval(const struct device *dev, struct video_frmival *v)
++{
++	struct ov5647_data *d = dev->data;
++	if (!v) { return -EINVAL; }
++	k_mutex_lock(&d->lock, K_FOREVER);
++	/* Actual interval derives from the fixed Linux HTS/VTS/pixel-rate tuple. */
++	v->numerator = (uint32_t)d->mode->hts * d->mode->vts;
++	v->denominator = d->mode->pixel_rate;
++	k_mutex_unlock(&d->lock); return 0;
++}
++static int set_interval(const struct device *dev, struct video_frmival *v)
++{
++	if (!v || !v->numerator || !v->denominator) { return -EINVAL; }
++	/* Fixed-rate modes: report the achievable interval without changing HTS/VTS. */
++	return get_interval(dev, v);
++}
++static int enum_interval(const struct device *dev, struct video_frmival_enum *e)
++{
++	ARG_UNUSED(dev);
++	if (!e || !e->format || e->index || e->format->pixelformat != VIDEO_PIX_FMT_SBGGR10P) {
++		return -EINVAL;
++	}
++	for (size_t i = 0; i < ARRAY_SIZE(modes); i++) {
++		if (modes[i].width == e->format->width && modes[i].height == e->format->height) {
++			e->type = VIDEO_FRMIVAL_TYPE_DISCRETE;
++			e->discrete.numerator = (uint32_t)modes[i].hts * modes[i].vts;
++			e->discrete.denominator = modes[i].pixel_rate;
++			return 0;
++		}
++	}
++	return -ENOTSUP;
++}
++static int set_ctrl(const struct device *dev, uint32_t id)
++{
++	struct ov5647_data *d = dev->data;
++	int ret = 0;
++	k_mutex_lock(&d->lock, K_FOREVER);
++	switch (id) {
++	case VIDEO_CID_ANALOGUE_GAIN:
++		if (d->gain.val < 16 || d->gain.val > 1023) { ret = -ERANGE; break; }
++		if (d->streaming) { ret = wr16(dev, 0x350a, d->gain.val); }
++		break;
++	case VIDEO_CID_TEST_PATTERN:
++		if (d->pattern.val < 0 || d->pattern.val > 1) { ret = -ERANGE; break; }
++		if (d->streaming) { ret = wr(dev, 0x503d, d->pattern.val ? 0x80 : 0); }
++		break;
++	default: ret = -ENOTSUP; break;
++	}
++	k_mutex_unlock(&d->lock); return ret;
++}
++static DEVICE_API(video, ov5647_api) = {
++	.set_format=set_fmt, .get_format=get_fmt, .get_caps=get_caps,
++	.set_stream=set_stream, .set_ctrl=set_ctrl, .get_frmival=get_interval,
++	.set_frmival=set_interval, .enum_frmival=enum_interval,
++};
++static int init(const struct device *dev)
++{
++	const struct ov5647_config *c = dev->config;
++	struct ov5647_data *d = dev->data;
++	int ret;
++	uint8_t hi, lo;
++	k_mutex_init(&d->lock);
++	if (c->xclk != 25000000U) {
++		LOG_ERR("Linux mode tables require 25 MHz XCLK; got %u", c->xclk);
++		return -EINVAL;
++	}
++	if (c->pinctrl && (ret = pinctrl_apply_state(c->pinctrl, PINCTRL_STATE_DEFAULT))) {
++		return ret;
++	}
++	if (!i2c_is_ready_dt(&c->i2c)) { return -ENODEV; }
++	if ((ret = gpio_setup(&c->reset, GPIO_OUTPUT_ACTIVE)) ||
++	    (ret = gpio_setup(&c->pwdn, GPIO_OUTPUT_ACTIVE)) ||
++	    (ret = gpio_setup(&c->enable, GPIO_OUTPUT_ACTIVE))) { return ret; }
++	k_msleep(20);
++	if (c->pwdn.port && (ret = gpio_pin_set_dt(&c->pwdn, 0))) { return ret; }
++	if (c->reset.port && (ret = gpio_pin_set_dt(&c->reset, 0))) { return ret; }
++	k_msleep(20);
++	/* xclk-frequency declares the externally supplied clock; it does not program it. */
++	if ((ret = wr(dev, 0x0103, 1))) { return ret; }
++	k_msleep(5);
++	if ((ret = rd(dev, 0x300a, &hi)) || (ret = rd(dev, 0x300b, &lo))) { return ret; }
++	if (hi != 0x56 || lo != 0x47) {
++		LOG_ERR("chip ID %02x%02x, expected 5647", hi, lo); return -ENODEV;
++	}
++	if ((ret = wr(dev, 0x3000, 0x0f)) || (ret = wr(dev, 0x3001, 0xff)) ||
++	    (ret = wr(dev, 0x3002, 0xe4)) || (ret = standby(dev))) { return ret; }
++	ret = video_init_ctrl(&d->pixel_rate, dev, VIDEO_CID_PIXEL_RATE,
++		(struct video_ctrl_range){.min64=55000000,.max64=87500000,.step64=1,.def64=55000000});
++	if (ret) { return ret; }
++	ret = video_init_ctrl(&d->lanes, dev, VIDEO_CID_SYNA_SENSOR_NUM_LANES,
++		(struct video_ctrl_range){.min=2,.max=2,.step=1,.def=2});
++	if (ret) { return ret; }
++	ret = video_init_ctrl(&d->gain, dev, VIDEO_CID_ANALOGUE_GAIN,
++		(struct video_ctrl_range){.min=16,.max=1023,.step=1,.def=32});
++	if (ret) { return ret; }
++	ret = video_init_menu_ctrl(&d->pattern, dev, VIDEO_CID_TEST_PATTERN, 0, test_patterns);
++	if (ret) { return ret; }
++	d->gain.val = 32;
++	d->mode = &modes[0];
++	d->fmt = (struct video_format){.type=VIDEO_BUF_TYPE_OUTPUT,
++		.pixelformat=VIDEO_PIX_FMT_SBGGR10P,.width=640,.height=480,.pitch=640};
++	LOG_INF("OV5647 chip ID 0x5647 verified; CSI RAW10, 2 lanes; requires external 25 MHz XCLK");
++	return 0;
++}
++#define OV5647_DEFINE(n) \
++	COND_CODE_1(DT_INST_NODE_HAS_PROP(n, pinctrl_0), (PINCTRL_DT_INST_DEFINE(n)), ()); \
++	static struct ov5647_data data_##n; \
++	static const struct ov5647_config config_##n = { \
++		.i2c=I2C_DT_SPEC_INST_GET(n), \
++		.enable=GPIO_DT_SPEC_INST_GET_OR(n, enable_gpios, {0}), \
++		.pwdn=GPIO_DT_SPEC_INST_GET_OR(n, powerdown_gpios, {0}), \
++		.reset=GPIO_DT_SPEC_INST_GET_OR(n, reset_gpios, {0}), \
++		.pinctrl=COND_CODE_1(DT_INST_NODE_HAS_PROP(n, pinctrl_0), \
++			(PINCTRL_DT_INST_DEV_CONFIG_GET(n)), (NULL)), \
++		.xclk=DT_INST_PROP(n, xclk_frequency), \
++		.noncontinuous=DT_INST_PROP(n, clock_noncontinuous), \
++	}; \
++	DEVICE_DT_INST_DEFINE(n, init, NULL, &data_##n, &config_##n, POST_KERNEL, \
++		UTIL_DEC(UTIL_DEC(UTIL_DEC(CONFIG_VIDEO_INIT_PRIORITY))), &ov5647_api); \
++	VIDEO_DEVICE_DEFINE(ov5647_##n, DEVICE_DT_INST_GET(n), NULL);
++DT_INST_FOREACH_STATUS_OKAY(OV5647_DEFINE)
+diff --git a/drivers/video/ov5647_regs.h b/drivers/video/ov5647_regs.h
+new file mode 100644
+index 0000000..e875a07
+--- /dev/null
++++ b/drivers/video/ov5647_regs.h
+@@ -0,0 +1,373 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ * OV5647 register tables derived from Linux v6.12 drivers/media/i2c/ov5647.c.
++ * Copyright (C) 2011 Sylwester Nawrocki <s.nawrocki@samsung.com>
++ * Copyright (C) 2006-7 Jonathan Corbet <corbet@lwn.net>
++ * Copyright (C) 2016, Synopsys, Inc.
++ * All tables require a 25 MHz external sensor clock.
++ */
++#ifndef SYNA_OV5647_REGS_H
++#define SYNA_OV5647_REGS_H
++
++static const struct ov5647_reg ov5647_640x480_regs[] = {
++	{0x0100, 0x00},
++	{0x0103, 0x01},
++	{0x3035, 0x11},
++	{0x3036, 0x46},
++	{0x303c, 0x11},
++	{0x3821, 0x07},
++	{0x3820, 0x41},
++	{0x370c, 0x03},
++	{0x3612, 0x59},
++	{0x3618, 0x00},
++	{0x5000, 0x06},
++	{0x5003, 0x08},
++	{0x5a00, 0x08},
++	{0x3000, 0xff},
++	{0x3001, 0xff},
++	{0x3002, 0xff},
++	{0x301d, 0xf0},
++	{0x3a18, 0x00},
++	{0x3a19, 0xf8},
++	{0x3c01, 0x80},
++	{0x3b07, 0x0c},
++	{0x380c, 0x07},
++	{0x380d, 0x3c},
++	{0x3814, 0x35},
++	{0x3815, 0x35},
++	{0x3708, 0x64},
++	{0x3709, 0x52},
++	{0x3808, 0x02},
++	{0x3809, 0x80},
++	{0x380a, 0x01},
++	{0x380b, 0xe0},
++	{0x3800, 0x00},
++	{0x3801, 0x10},
++	{0x3802, 0x00},
++	{0x3803, 0x00},
++	{0x3804, 0x0a},
++	{0x3805, 0x2f},
++	{0x3806, 0x07},
++	{0x3807, 0x9f},
++	{0x3630, 0x2e},
++	{0x3632, 0xe2},
++	{0x3633, 0x23},
++	{0x3634, 0x44},
++	{0x3620, 0x64},
++	{0x3621, 0xe0},
++	{0x3600, 0x37},
++	{0x3704, 0xa0},
++	{0x3703, 0x5a},
++	{0x3715, 0x78},
++	{0x3717, 0x01},
++	{0x3731, 0x02},
++	{0x370b, 0x60},
++	{0x3705, 0x1a},
++	{0x3f05, 0x02},
++	{0x3f06, 0x10},
++	{0x3f01, 0x0a},
++	{0x3a08, 0x01},
++	{0x3a09, 0x2e},
++	{0x3a0a, 0x00},
++	{0x3a0b, 0xfb},
++	{0x3a0d, 0x02},
++	{0x3a0e, 0x01},
++	{0x3a0f, 0x58},
++	{0x3a10, 0x50},
++	{0x3a1b, 0x58},
++	{0x3a1e, 0x50},
++	{0x3a11, 0x60},
++	{0x3a1f, 0x28},
++	{0x4001, 0x02},
++	{0x4004, 0x02},
++	{0x4000, 0x09},
++	{0x3000, 0x00},
++	{0x3001, 0x00},
++	{0x3002, 0x00},
++	{0x3017, 0xe0},
++	{0x301c, 0xfc},
++	{0x3636, 0x06},
++	{0x3016, 0x08},
++	{0x3827, 0xec},
++	{0x3018, 0x44},
++	{0x3035, 0x21},
++	{0x3106, 0xf5},
++	{0x3034, 0x1a},
++	{0x301c, 0xf8},
++	{0x4800, 0x34},
++	{0x3503, 0x03},
++	{0x0100, 0x01},
++};
++
++static const struct ov5647_reg ov5647_2x2binned_regs[] = {
++	{0x0100, 0x00},
++	{0x0103, 0x01},
++	{0x3034, 0x1a},
++	{0x3035, 0x21},
++	{0x3036, 0x62},
++	{0x303c, 0x11},
++	{0x3106, 0xf5},
++	{0x3827, 0xec},
++	{0x370c, 0x03},
++	{0x3612, 0x59},
++	{0x3618, 0x00},
++	{0x5000, 0x06},
++	{0x5002, 0x41},
++	{0x5003, 0x08},
++	{0x5a00, 0x08},
++	{0x3000, 0x00},
++	{0x3001, 0x00},
++	{0x3002, 0x00},
++	{0x3016, 0x08},
++	{0x3017, 0xe0},
++	{0x3018, 0x44},
++	{0x301c, 0xf8},
++	{0x301d, 0xf0},
++	{0x3a18, 0x00},
++	{0x3a19, 0xf8},
++	{0x3c01, 0x80},
++	{0x3b07, 0x0c},
++	{0x3800, 0x00},
++	{0x3801, 0x00},
++	{0x3802, 0x00},
++	{0x3803, 0x00},
++	{0x3804, 0x0a},
++	{0x3805, 0x3f},
++	{0x3806, 0x07},
++	{0x3807, 0xa3},
++	{0x3808, 0x05},
++	{0x3809, 0x10},
++	{0x380a, 0x03},
++	{0x380b, 0xcc},
++	{0x380c, 0x07},
++	{0x380d, 0x68},
++	{0x3811, 0x0c},
++	{0x3813, 0x06},
++	{0x3814, 0x31},
++	{0x3815, 0x31},
++	{0x3630, 0x2e},
++	{0x3632, 0xe2},
++	{0x3633, 0x23},
++	{0x3634, 0x44},
++	{0x3636, 0x06},
++	{0x3620, 0x64},
++	{0x3621, 0xe0},
++	{0x3600, 0x37},
++	{0x3704, 0xa0},
++	{0x3703, 0x5a},
++	{0x3715, 0x78},
++	{0x3717, 0x01},
++	{0x3731, 0x02},
++	{0x370b, 0x60},
++	{0x3705, 0x1a},
++	{0x3f05, 0x02},
++	{0x3f06, 0x10},
++	{0x3f01, 0x0a},
++	{0x3a08, 0x01},
++	{0x3a09, 0x28},
++	{0x3a0a, 0x00},
++	{0x3a0b, 0xf6},
++	{0x3a0d, 0x08},
++	{0x3a0e, 0x06},
++	{0x3a0f, 0x58},
++	{0x3a10, 0x50},
++	{0x3a1b, 0x58},
++	{0x3a1e, 0x50},
++	{0x3a11, 0x60},
++	{0x3a1f, 0x28},
++	{0x4001, 0x02},
++	{0x4004, 0x04},
++	{0x4000, 0x09},
++	{0x4837, 0x16},
++	{0x4800, 0x24},
++	{0x3503, 0x03},
++	{0x3820, 0x41},
++	{0x3821, 0x07},
++	{0x350a, 0x00},
++	{0x350b, 0x10},
++	{0x3500, 0x00},
++	{0x3501, 0x1a},
++	{0x3502, 0xf0},
++	{0x3212, 0xa0},
++	{0x0100, 0x01},
++};
++
++static const struct ov5647_reg ov5647_1080p30_regs[] = {
++	{0x0100, 0x00},
++	{0x0103, 0x01},
++	{0x3034, 0x1a},
++	{0x3035, 0x21},
++	{0x3036, 0x62},
++	{0x303c, 0x11},
++	{0x3106, 0xf5},
++	{0x3821, 0x06},
++	{0x3820, 0x00},
++	{0x3827, 0xec},
++	{0x370c, 0x03},
++	{0x3612, 0x5b},
++	{0x3618, 0x04},
++	{0x5000, 0x06},
++	{0x5002, 0x41},
++	{0x5003, 0x08},
++	{0x5a00, 0x08},
++	{0x3000, 0x00},
++	{0x3001, 0x00},
++	{0x3002, 0x00},
++	{0x3016, 0x08},
++	{0x3017, 0xe0},
++	{0x3018, 0x44},
++	{0x301c, 0xf8},
++	{0x301d, 0xf0},
++	{0x3a18, 0x00},
++	{0x3a19, 0xf8},
++	{0x3c01, 0x80},
++	{0x3b07, 0x0c},
++	{0x380c, 0x09},
++	{0x380d, 0x70},
++	{0x3814, 0x11},
++	{0x3815, 0x11},
++	{0x3708, 0x64},
++	{0x3709, 0x12},
++	{0x3808, 0x07},
++	{0x3809, 0x80},
++	{0x380a, 0x04},
++	{0x380b, 0x38},
++	{0x3800, 0x01},
++	{0x3801, 0x5c},
++	{0x3802, 0x01},
++	{0x3803, 0xb2},
++	{0x3804, 0x08},
++	{0x3805, 0xe3},
++	{0x3806, 0x05},
++	{0x3807, 0xf1},
++	{0x3811, 0x04},
++	{0x3813, 0x02},
++	{0x3630, 0x2e},
++	{0x3632, 0xe2},
++	{0x3633, 0x23},
++	{0x3634, 0x44},
++	{0x3636, 0x06},
++	{0x3620, 0x64},
++	{0x3621, 0xe0},
++	{0x3600, 0x37},
++	{0x3704, 0xa0},
++	{0x3703, 0x5a},
++	{0x3715, 0x78},
++	{0x3717, 0x01},
++	{0x3731, 0x02},
++	{0x370b, 0x60},
++	{0x3705, 0x1a},
++	{0x3f05, 0x02},
++	{0x3f06, 0x10},
++	{0x3f01, 0x0a},
++	{0x3a08, 0x01},
++	{0x3a09, 0x4b},
++	{0x3a0a, 0x01},
++	{0x3a0b, 0x13},
++	{0x3a0d, 0x04},
++	{0x3a0e, 0x03},
++	{0x3a0f, 0x58},
++	{0x3a10, 0x50},
++	{0x3a1b, 0x58},
++	{0x3a1e, 0x50},
++	{0x3a11, 0x60},
++	{0x3a1f, 0x28},
++	{0x4001, 0x02},
++	{0x4004, 0x04},
++	{0x4000, 0x09},
++	{0x4837, 0x19},
++	{0x4800, 0x34},
++	{0x3503, 0x03},
++	{0x0100, 0x01},
++};
++
++static const struct ov5647_reg ov5647_2592x1944_regs[] = {
++	{0x0100, 0x00},
++	{0x0103, 0x01},
++	{0x3034, 0x1a},
++	{0x3035, 0x21},
++	{0x3036, 0x69},
++	{0x303c, 0x11},
++	{0x3106, 0xf5},
++	{0x3821, 0x06},
++	{0x3820, 0x00},
++	{0x3827, 0xec},
++	{0x370c, 0x03},
++	{0x3612, 0x5b},
++	{0x3618, 0x04},
++	{0x5000, 0x06},
++	{0x5002, 0x41},
++	{0x5003, 0x08},
++	{0x5a00, 0x08},
++	{0x3000, 0x00},
++	{0x3001, 0x00},
++	{0x3002, 0x00},
++	{0x3016, 0x08},
++	{0x3017, 0xe0},
++	{0x3018, 0x44},
++	{0x301c, 0xf8},
++	{0x301d, 0xf0},
++	{0x3a18, 0x00},
++	{0x3a19, 0xf8},
++	{0x3c01, 0x80},
++	{0x3b07, 0x0c},
++	{0x380c, 0x0b},
++	{0x380d, 0x1c},
++	{0x3814, 0x11},
++	{0x3815, 0x11},
++	{0x3708, 0x64},
++	{0x3709, 0x12},
++	{0x3808, 0x0a},
++	{0x3809, 0x20},
++	{0x380a, 0x07},
++	{0x380b, 0x98},
++	{0x3800, 0x00},
++	{0x3801, 0x00},
++	{0x3802, 0x00},
++	{0x3803, 0x00},
++	{0x3804, 0x0a},
++	{0x3805, 0x3f},
++	{0x3806, 0x07},
++	{0x3807, 0xa3},
++	{0x3811, 0x10},
++	{0x3813, 0x06},
++	{0x3630, 0x2e},
++	{0x3632, 0xe2},
++	{0x3633, 0x23},
++	{0x3634, 0x44},
++	{0x3636, 0x06},
++	{0x3620, 0x64},
++	{0x3621, 0xe0},
++	{0x3600, 0x37},
++	{0x3704, 0xa0},
++	{0x3703, 0x5a},
++	{0x3715, 0x78},
++	{0x3717, 0x01},
++	{0x3731, 0x02},
++	{0x370b, 0x60},
++	{0x3705, 0x1a},
++	{0x3f05, 0x02},
++	{0x3f06, 0x10},
++	{0x3f01, 0x0a},
++	{0x3a08, 0x01},
++	{0x3a09, 0x28},
++	{0x3a0a, 0x00},
++	{0x3a0b, 0xf6},
++	{0x3a0d, 0x08},
++	{0x3a0e, 0x06},
++	{0x3a0f, 0x58},
++	{0x3a10, 0x50},
++	{0x3a1b, 0x58},
++	{0x3a1e, 0x50},
++	{0x3a11, 0x60},
++	{0x3a1f, 0x28},
++	{0x4001, 0x02},
++	{0x4004, 0x04},
++	{0x4000, 0x09},
++	{0x4837, 0x19},
++	{0x4800, 0x24},
++	{0x3503, 0x03},
++	{0x0100, 0x01},
++};
++
++#endif
++
+diff --git a/dts/bindings/video/ovti,ov5647.yaml b/dts/bindings/video/ovti,ov5647.yaml
+new file mode 100644
+index 0000000..fb03f20
+--- /dev/null
++++ b/dts/bindings/video/ovti,ov5647.yaml
+@@ -0,0 +1,25 @@
++# SPDX-License-Identifier: GPL-2.0-only
++description: OmniVision OV5647 RAW10 MIPI CSI-2 sensor (25 MHz mode tables)
++compatible: "ovti,ov5647"
++include: [i2c-device.yaml, pinctrl-device.yaml]
++properties:
++  xclk-frequency:
++    type: int
++    required: true
++    const: 25000000
++    description: Actual externally supplied XCLK in Hz; does not configure a clock generator.
++  enable-gpios:
++    type: phandle-array
++    description: Optional module supply or board camera-enable signal, logical active enables the module.
++  powerdown-gpios:
++    type: phandle-array
++    description: Optional sensor PWDN signal, logical active powers the sensor down.
++  reset-gpios:
++    type: phandle-array
++    description: Optional reset signal, logical active asserts reset.
++  clock-noncontinuous:
++    type: boolean
++    description: Gate the CSI clock lane between transmissions.
++child-binding:
++  child-binding:
++    include: video-interfaces.yaml
+diff --git a/samples/media_demo_app/rtp_video_call/boards/sr257_rdk_sr257_cm85_ov5647_csi1.overlay b/samples/media_demo_app/rtp_video_call/boards/sr257_rdk_sr257_cm85_ov5647_csi1.overlay
+new file mode 100644
+index 0000000..36d0560
+--- /dev/null
++++ b/samples/media_demo_app/rtp_video_call/boards/sr257_rdk_sr257_cm85_ov5647_csi1.overlay
+@@ -0,0 +1,33 @@
++#include <zephyr/dt-bindings/gpio/gpio.h>
++#include <zephyr/dt-bindings/video/video-interfaces.h>
++
++&ov02c10_0 { status = "disabled"; };
++&imx415_0 { status = "disabled"; };
++&imx415_1 { status = "disabled"; };
++&imx681_1 { status = "disabled"; };
++&csi0 { status = "disabled"; };
++&csi1 { status = "okay"; };
++&csi1_in { remote-endpoint-label = "ov5647_csi1_out"; };
++&lp_i2c1 {
++	status = "okay";
++	clock-frequency = <100000>;
++	ov5647_csi1: ov5647@36 {
++		compatible = "ovti,ov5647";
++		reg = <0x36>;
++		/* Rev C CSI1 camera-control pins taken from the board's IMX415 node.
++		 * GPIO10 is treated as MODULE ENABLE, not direct sensor PWDN.
++		 * Confirm these signals and physical 25 MHz XCLK during bring-up. */
++		enable-gpios = <&ulp_gpio0 10 GPIO_ACTIVE_HIGH>;
++		reset-gpios = <&ulp_gpio0 27 GPIO_ACTIVE_LOW>;
++		xclk-frequency = <25000000>;
++		clock-noncontinuous;
++		status = "okay";
++		port {
++			ov5647_csi1_out: endpoint {
++				bus-type = <VIDEO_BUS_TYPE_CSI2_DPHY>;
++				data-lanes = <1 2>;
++				remote-endpoint-label = "csi1_in";
++			};
++		};
++	};
++};
+diff --git a/subsys/media/pipelines/include/isp_full_soc_config.h b/subsys/media/pipelines/include/isp_full_soc_config.h
+index 3d62064..dacbaed 100644
+--- a/subsys/media/pipelines/include/isp_full_soc_config.h
++++ b/subsys/media/pipelines/include/isp_full_soc_config.h
+@@ -16,9 +16,23 @@
+ extern "C" {
+ #endif
+ 
+-/** @brief Selected CSI host instance used by ISP full pipeline (IMX415 on csi1). */
++/** @brief Selected CSI host instance used by ISP full pipeline (IMX415/OV5647 on csi1). */
+ #define CSI_HOST_INSTANCE MIPI_CSI_INSTANCE_1
+ 
++#if defined(CONFIG_VIDEO_OV5647)
++/* Full ISP: OV5647 1920x1080@30fps (1:1 non-binned) -> HW scale -> 1280x720 NV12 */
++#define ISP_INPUT_WIDTH  1920
++#define ISP_INPUT_HEIGHT 1080
++
++/** @brief MIPI D-PHY frequency in kHz (OV5647 2-lane). */
++#define DPHY_FREQ 200000
++
++/** @brief Number of active CSI data lanes (OV5647 uses 2-lane MIPI CSI-2). */
++#define LANE_COUNT 2
++
++/** @brief Input pixel format received from camera/CSI path (OV5647 RAW10 BGGR). */
++#define FMT VIDEO_PIX_FMT_SBGGR10P
++#else
+ #define ISP_INPUT_WIDTH  3840
+ #define ISP_INPUT_HEIGHT 2160
+ 
+@@ -30,6 +44,7 @@ extern "C" {
+ 
+ /** @brief Input pixel format received from camera/CSI path (IMX415 RAW12 GBRG). */
+ #define FMT VIDEO_PIX_FMT_SGBRG10P
++#endif
+ 
+ /** @brief Timing mode constant applied during camera/ISP setup. */
+ #define TIMING_MODE CAMERA_TIMING_MODE
+@@ -40,12 +55,17 @@ extern "C" {
+ /** @brief Output pixel format produced by ISP full processing. */
+ #define OUT_FMT VIDEO_PIX_FMT_NV12
+ 
+-/** @brief CSI out instance used for pixel routing to ISP full (IMX415 on CSI RX2). */
++/** @brief CSI out instance used for pixel routing to ISP full (CSI RX2). */
+ #define IPI_INSTANCE CSI_RX2_IPI0
+ 
+ /** @brief Encoder input width aligned to 64-byte ISP DMA boundary. */
++#if defined(CONFIG_VIDEO_OV5647)
++#define ISP_OUTPUT_WIDTH         1280
++#define ISP_OUTPUT_HEIGHT        720
++#else
+ #define ISP_OUTPUT_WIDTH         1920
+ #define ISP_OUTPUT_HEIGHT        1080
++#endif
+ 
+ /**
+  * @brief Central codec switch for media example pipelines.
+diff --git a/subsys/media/plugins/src/CameraSourceFull.cpp b/subsys/media/plugins/src/CameraSourceFull.cpp
+index d6d99e5..efab592 100644
+--- a/subsys/media/plugins/src/CameraSourceFull.cpp
++++ b/subsys/media/plugins/src/CameraSourceFull.cpp
+@@ -525,6 +525,42 @@ CameraFullSourceComponent::start()
+ 
+     captureStarted_ = true;
+ 
++#if defined(CONFIG_VIDEO_OV5647)
++    const struct device *sensor = DEVICE_DT_GET(DT_NODELABEL(ov5647_csi1));
++    struct video_control gain = { .id = VIDEO_CID_ANALOGUE_GAIN, .val = 32 };
++    int tune_ret = device_is_ready(sensor) ? video_set_ctrl(sensor, &gain) : -ENODEV;
++    k_msleep(300);
++    struct syna_isp_wb_attr wb_attr = {
++        .enable = true,
++        .r_gain = 1200U,
++        .gr_gain = 1024U,
++        .gb_gain = 1024U,
++        .b_gain = 1500U,
++    };
++    struct video_control wb_ctrl = {};
++    wb_ctrl.id = VIDEO_CID_SYNA_ISP_PQ_WB;
++    wb_ctrl.val64 = static_cast<int64_t>(reinterpret_cast<uintptr_t>(&wb_attr));
++    if (tune_ret == 0) {
++        tune_ret = video_set_ctrl(dev, &wb_ctrl);
++    }
++    struct video_control tuning[] = {
++        { .id = VIDEO_CID_SYNA_ISP_PQ_GAMMA_OUT,
++          .val = VIDEO_SYNA_ISP_PQ_GAMMA_ENCODE(true, 1) },
++        { .id = VIDEO_CID_SYNA_ISP_PQ_2DNR,
++          .val = VIDEO_SYNA_ISP_PQ_2DNR_ENCODE(1, 16, 80) },
++    };
++    for (size_t i = 0; tune_ret == 0 && i < ARRAY_SIZE(tuning); ++i) {
++        tune_ret = video_set_ctrl(dev, &tuning[i]);
++    }
++    if (tune_ret != 0) {
++        LOG_WRN("OV5647 Full ISP tuning failed: %d", tune_ret);
++    } else {
++        LOG_INF("OV5647 FULL-ISP (%ux%u->%ux%u): gain=2x WB=1200/1024/1024/1500 gamma=1 2DNR=16/80",
++                (unsigned int)ISP_INPUT_WIDTH, (unsigned int)ISP_INPUT_HEIGHT,
++                (unsigned int)frameWidth_, (unsigned int)frameHeight_);
++    }
++#endif
++
+     LOG_INF(
+              "CameraFullSourceComponent::start <<<\n");
+ 
+-- 
+2.53.0
+

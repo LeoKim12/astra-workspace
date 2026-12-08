@@ -1,0 +1,329 @@
+From ca4d5c65939645841bf51a36d526b4df8e17abf9 Mon Sep 17 00:00:00 2001
+From: LeoKim12 <99783181+LeoKim12@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:36:28 +0900
+Subject: [PATCH] OV5647: add Full ISP sensor adapter with tuned PQ defaults
+ (BLS=OFF, CCM, CPROC)
+
+---
+ drivers/isp/CMakeLists.txt                    |   7 +
+ .../sensor/omnivision_ov5647/ov5647_isp.c     | 290 ++++++++++++++++++
+ 2 files changed, 297 insertions(+)
+ create mode 100644 drivers/isp/mpp/component/sensor/omnivision_ov5647/ov5647_isp.c
+
+diff --git a/drivers/isp/CMakeLists.txt b/drivers/isp/CMakeLists.txt
+index 7274b55..68845c2 100644
+--- a/drivers/isp/CMakeLists.txt
++++ b/drivers/isp/CMakeLists.txt
+@@ -513,6 +513,13 @@ if(OSTYPE STREQUAL "zephyr")
+                         ${ISP_DIR}/mpp/component/sensor/omnivision_ov02c10
+                         ${ISP_DIR}/mpp/component/sensor/omnivision_ov02c10/calib/ISP2CORE_V2501
+                     )
++                elseif(sensor STREQUAL "ov5647")
++                    if(EXISTS "${ISP_DIR}/mpp/component/sensor/omnivision_ov5647/ov5647_isp.c")
++                        list(APPEND _ISP_SENSOR_SRCS ${ISP_DIR}/mpp/component/sensor/omnivision_ov5647/ov5647_isp.c)
++                    endif()
++                    list(APPEND _ISP_SENSOR_INC_DIRS
++                        ${ISP_DIR}/mpp/component/sensor/omnivision_ov5647
++                    )
+                 endif()
+             endforeach()
+             list(REMOVE_DUPLICATES _ISP_SENSOR_SRCS)
+diff --git a/drivers/isp/mpp/component/sensor/omnivision_ov5647/ov5647_isp.c b/drivers/isp/mpp/component/sensor/omnivision_ov5647/ov5647_isp.c
+new file mode 100644
+index 0000000..310e6a3
+--- /dev/null
++++ b/drivers/isp/mpp/component/sensor/omnivision_ov5647/ov5647_isp.c
+@@ -0,0 +1,290 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ * OV5647 ISP metadata/AE adapter. Zephyr owns mode programming and streaming.
++ * Register encodings and timing tuples match the Linux-derived sensor driver.
++ */
++#include <string.h>
++#include <zephyr/device.h>
++#include <zephyr/drivers/i2c.h>
++#include <zephyr/logging/log.h>
++#include <zephyr/sys/util.h>
++#include "vsios_type.h"
++#include "vsios_error.h"
++#include "vsi_comm_video.h"
++#include "vsi_comm_isp.h"
++#include "vsi_comm_sns.h"
++#include "mpi_isp_bls_v11.h"
++#include "mpi_isp_wdr.h"
++#include "mpi_isp_ee.h"
++#include "mpi_isp_dmsc_v20.h"
++#include "mpi_isp_ccm_v11.h"
++#include "mpi_isp_cproc.h"
++
++LOG_MODULE_REGISTER(ov5647_isp, CONFIG_VIDEO_LOG_LEVEL);
++static const struct i2c_dt_spec sensor_i2c = I2C_DT_SPEC_GET(DT_NODELABEL(ov5647_csi1));
++enum { VTS_H, VTS_L, EXP_H, EXP_M, EXP_L, GAIN_H, GAIN_L, REG_COUNT };
++struct timing { vsi_u32_t w, h, hts, vts, rate; };
++static const struct timing timings[] = {
++    {640,480,1852,0x1f8,55000000}, {1296,972,1896,0x59b,81666700},
++    {1920,1080,2416,0x450,81666700}, {2592,1944,2844,0x7b0,87500000}
++};
++struct sensor_state {
++    ISP_SNS_REGS_INFO_S regs;
++    AE_SNS_DEFAULT_S ae;
++    const struct timing *timing;
++};
++static struct sensor_state states[ISP_DEV_CNT][ISP_PORT_CNT];
++static struct sensor_state *state(ISP_PORT p)
++{
++    return p.devId < ISP_DEV_CNT && p.portId < ISP_PORT_CNT ? &states[p.devId][p.portId] : NULL;
++}
++static void put16(struct sensor_state *s, unsigned int first, vsi_u32_t v)
++{
++    s->regs.snsData[first].data = (v >> 8) & 255;
++    s->regs.snsData[first + 1].data = v & 255;
++}
++static void exposure(struct sensor_state *s, vsi_u32_t lines)
++{
++    s->regs.snsData[EXP_H].data = (lines >> 12) & 15;
++    s->regs.snsData[EXP_M].data = (lines >> 4) & 255;
++    s->regs.snsData[EXP_L].data = (lines & 15) << 4;
++}
++static int metadata_mode(ISP_PORT p, ISP_SNS_MODE_S *mode)
++{
++    struct sensor_state *s = state(p);
++    if (!s || !mode || mode->hdrMode != HDR_MODE_LINEAR) { return VSI_ERR_ILLEGAL_PARAM; }
++    const struct timing *t = NULL;
++    for (size_t i = 0; i < ARRAY_SIZE(timings); i++) {
++        if (timings[i].w == mode->width && timings[i].h == mode->height) { t = &timings[i]; break; }
++    }
++    if (!t) { return VSI_ERR_NOT_SUPPORT; }
++    s->timing = t;
++    memset(&s->ae, 0, sizeof(s->ae));
++    s->ae.fullLinesMax = 32767;
++    s->ae.fullLinesStd = s->ae.fullLines = t->vts;
++    s->ae.fps = (vsi_u32_t)(((uint64_t)t->rate * ISP_SNS_FPS_ACCU) / (t->hts * t->vts));
++    s->ae.linesPer500ms = t->rate / (2 * t->hts);
++    s->ae.minIntLine = 4; s->ae.maxIntLine = t->vts - 4; s->ae.intLineStep = 1;
++    s->ae.minAgain = 1024; s->ae.maxAgain = 1023 * 64; s->ae.againStep = 64;
++    s->ae.minDgain = s->ae.maxDgain = 1024; s->ae.dgainStep = 1;
++    s->ae.runInterval = 1; s->ae.target = 48;
++    s->ae.dampOver = s->ae.dampUnder = 64; s->ae.tolerance = 5;
++    vsi_u32_t lines = MIN(1000U, t->vts - 4U);
++    s->ae.initExposure = lines * 2048;
++    put16(s, VTS_H, t->vts); exposure(s, lines); put16(s, GAIN_H, 32);
++    LOG_INF("ISP metadata %ux%u, HTS=%u VTS=%u; using core PQ defaults", t->w, t->h, t->hts, t->vts);
++    return VSI_SUCCESS;
++}
++static int sensor_init(ISP_PORT p, vsi_u8_t sns_dev)
++{
++    struct sensor_state *s = state(p);
++    if (!s || sns_dev > 1U || !i2c_is_ready_dt(&sensor_i2c)) { return VSI_ERR_ILLEGAL_PARAM; }
++    memset(s, 0, sizeof(*s));
++    s->regs.snsDev = sns_dev;
++    s->regs.slaveAddr = 0x36; s->regs.addrByteNum = 2; s->regs.dataByteNum = 1;
++    s->regs.regCnt = REG_COUNT; s->regs.delayMax = 2;
++    const vsi_u32_t addr[] = {0x380e,0x380f,0x3500,0x3501,0x3502,0x350a,0x350b};
++    for (size_t i = 0; i < REG_COUNT; i++) {
++        s->regs.snsData[i].regAddr = addr[i];
++        s->regs.snsData[i].delayFrameNum = 1;
++    }
++    return VSI_SUCCESS;
++}
++static int sensor_exit(ISP_PORT p)
++{
++    return state(p) ? VSI_SUCCESS : VSI_ERR_ILLEGAL_PARAM;
++}
++static int write_reg(ISP_PORT p, vsi_u32_t addr, vsi_u32_t value)
++{
++    if (!state(p) || addr > 65535 || value > 255) { return VSI_ERR_ILLEGAL_PARAM; }
++    uint8_t data[] = {addr >> 8, addr & 255, value};
++    return i2c_write_dt(&sensor_i2c, data, sizeof(data));
++}
++static int read_reg(ISP_PORT p, vsi_u32_t addr, vsi_u32_t *value)
++{
++    if (!state(p) || !value || addr > 65535) { return VSI_ERR_ILLEGAL_PARAM; }
++    uint8_t reg[] = {addr >> 8, addr & 255}, data;
++    int ret = i2c_write_read_dt(&sensor_i2c, reg, 2, &data, 1);
++    if (!ret) { *value = data; }
++    return ret;
++}
++/* ISP registration carries stream metadata; CSI/Zephyr controls actual hardware. */
++static int stream_metadata(ISP_PORT p, vsi_bool_t on)
++{
++    ARG_UNUSED(on);
++    return state(p) ? VSI_SUCCESS : VSI_ERR_ILLEGAL_PARAM;
++}
++static int set_isp_default(ISP_PORT p)
++{
++    if (p.devId != 0) {
++        return VSI_SUCCESS;
++    }
++
++    int rc_wdr = -1, rc_ee = -1, rc_dmsc = -1, rc_bls = -1, rc_ccm = -1, rc_cproc = -1;
++
++    static ISP_WDR_ATTR_S wdr;
++    if (VSI_MPI_ISP_GetWdrAttr(p, &wdr) == VSI_SUCCESS) {
++        wdr.enable = 0;
++        rc_wdr = VSI_MPI_ISP_SetWdrAttr(p, &wdr);
++    }
++
++    static ISP_EE_ATTR_S ee;
++    if (VSI_MPI_ISP_GetEeAttr(p, &ee) == VSI_SUCCESS) {
++        ee.enable = 0;
++        ee.curveEnable = 0;
++        ee.caEnable = 0;
++        ee.dciEnable = 0;
++        rc_ee = VSI_MPI_ISP_SetEeAttr(p, &ee);
++    }
++
++    static ISP_DMSC_V20_ATTR_S dmsc;
++    if (VSI_MPI_ISP_GetDmscV20Attr(p, &dmsc) == VSI_SUCCESS) {
++        dmsc.opType = OP_TYPE_MANUAL;
++        dmsc.sharpenEnable = 1;
++        dmsc.sharpenLineEnable = 0;
++        dmsc.manualAttr.sharpenAttr.sharpenFactorBlack = 80;
++        dmsc.manualAttr.sharpenAttr.sharpenFactorWhite = 80;
++        dmsc.manualAttr.sharpenAttr.sharpenClipBlack = 100;
++        dmsc.manualAttr.sharpenAttr.sharpenClipWhite = 100;
++        dmsc.manualAttr.sharpenAttr.denoise = 1;
++        rc_dmsc = VSI_MPI_ISP_SetDmscV20Attr(p, &dmsc);
++    }
++
++    /* OV5647 already runs on-sensor BLC (0x4000=0x09); Full ISP BLS=64
++     * causes unsigned underflow wrapping dark pixels (<64) to pure white! */
++    static ISP_BLS_V11_ATTR_S bls;
++    if (VSI_MPI_ISP_GetBlsV11Attr(p, &bls) == VSI_SUCCESS) {
++        bls.enable = 0;
++        bls.bitWidth = 12;
++        bls.opType = OP_TYPE_MANUAL;
++        for (int i = 0; i < 4; i++) {
++            bls.manualAttr.blackLevel[i] = 0;
++        }
++        rc_bls = VSI_MPI_ISP_SetBlsV11Attr(p, &bls);
++    }
++
++    /* OV5647 indoor 4000K-5000K CCM (Q7 fixed-point, row sum = 128 = 1.0)
++     * Converts raw Bayer RGB to accurate sRGB (vivid red/blue/yellow, neutral white). */
++    static ISP_CCM_V11_ATTR_S ccm;
++    if (VSI_MPI_ISP_GetCcmV11Attr(p, &ccm) == VSI_SUCCESS) {
++        static const vsi_s16_t ov5647_ccm[9] = {
++            218, -70, -20,
++            -45, 199, -26,
++            -13, -77, 218
++        };
++        ccm.opType = OP_TYPE_MANUAL;
++        for (int i = 0; i < 9; i++) {
++            ccm.manualAttr.colorMatrix[i] = ov5647_ccm[i];
++        }
++        ccm.manualAttr.rOffset = 0;
++        ccm.manualAttr.gOffset = 0;
++        ccm.manualAttr.bOffset = 0;
++        rc_ccm = VSI_MPI_ISP_SetCcmV11Attr(p, &ccm);
++    }
++
++    static ISP_CPROC_ATTR_S cproc;
++    if (VSI_MPI_ISP_GetCprocAttr(p, &cproc) == VSI_SUCCESS) {
++        cproc.enable = 1;
++        cproc.opType = OP_TYPE_MANUAL;
++        cproc.manualAttr.brightness = 0;
++        cproc.manualAttr.contrast = 136;    /* 1.06x */
++        cproc.manualAttr.saturation = 136;  /* 1.06x */
++        cproc.manualAttr.hue = 0;
++        rc_cproc = VSI_MPI_ISP_SetCprocAttr(p, &cproc);
++    }
++
++    LOG_INF("OV5647 Full ISP defaults: WDR=OFF(%d) EE=OFF(%d) DMSC=80(%d) BLS=OFF(%d) CCM(%d) CPROC(%d)",
++            rc_wdr, rc_ee, rc_dmsc, rc_bls, rc_ccm, rc_cproc);
++    return VSI_SUCCESS;
++}
++static int isp_funcs(ISP_SNS_FUNC_S *f)
++{
++    if (!f) { return VSI_ERR_NULL_PTR; }
++    memset(f, 0, sizeof(*f));
++    f->pfnSensorInit = sensor_init; f->pfnSensorExit = sensor_exit;
++    f->pfnWriteReg = write_reg; f->pfnReadReg = read_reg;
++    f->pfnSetMode = metadata_mode; f->pfnSetStream = stream_metadata;
++    f->pfnSetIspDefault = set_isp_default;
++    return VSI_SUCCESS;
++}
++static int ae_default(ISP_PORT p, AE_SNS_DEFAULT_S *ae)
++{
++    struct sensor_state *s = state(p);
++    if (!s || !s->timing || !ae) { return VSI_ERR_ILLEGAL_PARAM; }
++    *ae = s->ae; return VSI_SUCCESS;
++}
++static int slow_fps(ISP_PORT p, vsi_u32_t lines)
++{
++    struct sensor_state *s = state(p);
++    if (!s || !s->timing) { return VSI_ERR_ILLEGAL_PARAM; }
++    lines = CLAMP(lines, s->timing->vts, 32767U);
++    s->ae.fullLines = lines; s->ae.maxIntLine = lines - 4;
++    s->ae.fps = (vsi_u32_t)(((uint64_t)s->timing->rate * ISP_SNS_FPS_ACCU) / (s->timing->hts * lines));
++    put16(s, VTS_H, lines); return VSI_SUCCESS;
++}
++static int set_fps(ISP_PORT p, vsi_u32_t fps)
++{
++    struct sensor_state *s = state(p);
++    if (!s || !s->timing || !fps) { return VSI_ERR_ILLEGAL_PARAM; }
++    uint64_t lines = ((uint64_t)s->timing->rate * ISP_SNS_FPS_ACCU + (uint64_t)s->timing->hts * fps - 1) /
++                     ((uint64_t)s->timing->hts * fps);
++    if (lines < s->timing->vts || lines > 32767) { return VSI_ERR_NOT_SUPPORT; }
++    return slow_fps(p, lines);
++}
++static int update_exposure(ISP_PORT p, vsi_u32_t *lines)
++{
++    struct sensor_state *s = state(p);
++    if (!s || !s->timing || !lines) { return VSI_ERR_ILLEGAL_PARAM; }
++    lines[ISP_SNS_LINEAR_INDEX] = CLAMP(lines[ISP_SNS_LINEAR_INDEX], 4U, s->ae.maxIntLine);
++    exposure(s, lines[ISP_SNS_LINEAR_INDEX]); return VSI_SUCCESS;
++}
++static int update_gain(ISP_PORT p, vsi_u32_t *again, vsi_u32_t *dgain)
++{
++    struct sensor_state *s = state(p);
++    if (!s || !again || !dgain) { return VSI_ERR_ILLEGAL_PARAM; }
++    vsi_u32_t reg = CLAMP(again[ISP_SNS_LINEAR_INDEX] / 64U, 16U, 1023U);
++    again[ISP_SNS_LINEAR_INDEX] = reg * 64U; dgain[ISP_SNS_LINEAR_INDEX] = 1024;
++    put16(s, GAIN_H, reg); return VSI_SUCCESS;
++}
++static int exp_ratio(ISP_PORT p, ISP_EXP_RATIO_S *ratio)
++{
++    ARG_UNUSED(p); ARG_UNUSED(ratio); return VSI_ERR_NOT_SUPPORT;
++}
++static int reg_info(ISP_PORT p, ISP_SNS_REGS_INFO_S *regs)
++{
++    struct sensor_state *s = state(p);
++    if (!s || !s->timing || !regs) { return VSI_ERR_ILLEGAL_PARAM; }
++    *regs = s->regs; return VSI_SUCCESS;
++}
++static int ae_funcs(AE_SNS_FUNC_S *f)
++{
++    if (!f) { return VSI_ERR_NULL_PTR; }
++    memset(f, 0, sizeof(*f));
++    f->pfnGetAeDefault = ae_default; f->pfnSetFps = set_fps; f->pfnSlowFrameRate = slow_fps;
++    f->pfnIntTimeUpdate = update_exposure; f->pfnGainUpdate = update_gain;
++    f->pfnSetExpRatio = exp_ratio; f->pfnGetSnsRegInfo = reg_info;
++    return VSI_SUCCESS;
++}
++static int af_init(ISP_PORT p, vsi_u8_t dev)
++{
++    ARG_UNUSED(dev); return state(p) ? VSI_SUCCESS : VSI_ERR_ILLEGAL_PARAM;
++}
++static int af_pos(ISP_PORT p, ISP_FOCUS_POS_S *pos)
++{
++    ARG_UNUSED(p); ARG_UNUSED(pos); return VSI_ERR_NOT_SUPPORT;
++}
++static int af_default(ISP_PORT p, AF_SNS_DEFAULT_S *af)
++{
++    if (!state(p) || !af) { return VSI_ERR_ILLEGAL_PARAM; }
++    memset(af, 0, sizeof(*af)); return VSI_SUCCESS;
++}
++static int af_funcs(AF_SNS_FUNC_S *f)
++{
++    if (!f) { return VSI_ERR_NULL_PTR; }
++    memset(f, 0, sizeof(*f));
++    f->pfnFocusInit = af_init; f->pfnFocusExit = sensor_exit;
++    f->pfnFocusSetPos = af_pos; f->pfnFocusGetPos = af_pos; f->pfnGetAfDefault = af_default;
++    return VSI_SUCCESS;
++}
++ISP_SNS_OBJ_S snsObjOv5647 = {
++    .pfnInitIspSnsFunc = isp_funcs, .pfnInitAeSnsFunc = ae_funcs, .pfnInitAfSnsFunc = af_funcs
++};
+-- 
+2.53.0
+
