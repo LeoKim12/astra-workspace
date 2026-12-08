@@ -1,0 +1,7 @@
+[
+  {"filename": "eMMC/preboot.subimg.bin", "action": "flash", "partition": 1, "flash_offset": "0x0"},
+  {"filename": "eMMC/hpcore.subimg.bin", "action": "flash", "partition": 0, "flash_offset": "0x85000"},
+  {"filename": "eMMC/ulpcore.subimg.bin", "action": "flash", "partition": 0, "flash_offset": "0x885000"},
+  {"filename": "eMMC/hifi5.subimg.bin", "action": "flash", "partition": 0, "flash_offset": "0xB85000"},
+  {"filename": "eMMC/hifi1.subimg.bin", "action": "flash", "partition": 0, "flash_offset": "0xD85000"}
+]

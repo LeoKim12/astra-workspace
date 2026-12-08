@@ -17,7 +17,17 @@
 sr200-2.1.2-ws7-ov5647-patchset/
 ├── README.md
 ├── apply_patches.sh
+├── flash_emmc_usb.sh
 ├── hostboot_usb.sh
+├── emmc_image/
+│   ├── SHA256SUMS
+│   ├── eMMC/
+│   │   ├── preboot.subimg.bin
+│   │   ├── hpcore.subimg.bin
+│   │   └── ulpcore.subimg.bin
+│   └── hosttool/
+│       ├── keys.bin, spk.bin, bootloader.bin, flash.json
+│       └── syna_mcu_host_tool.py
 ├── patches/
 │   ├── synaptics/
 │   │   ├── 0001-ws7-lcd-idle-main-and-ft5336-touch.patch
@@ -140,10 +150,25 @@ west build --sysbuild -b sr257_rdk@C/sr257/cm85 \
   -Dmcuboot_BOARD=sr257_rdk@C/sr257/cm85
 ```
 
-### 3. SR200 USB RAM 부팅 (SR257 Rev C strap `000`)
+### 3. SR200 USB RAM 부팅 또는 eMMC 플래싱 (SR257 Rev C)
+
+#### A. USB RAM 부팅 (strap `000`: SW3 모두 OFF)
 ```bash
 ./hostboot_usb.sh rtp_video_call_lvgl_ws7_ov5647
 ```
+
+#### B. eMMC 플래싱 및 단독 부팅 (빌드 없이 포함된 `emmc_image/` 바로 사용 가능)
+1. SR257 Rev C 부트스트랩을 **USB 부팅(`000`)**으로 설정하고 Reset (호스트 PC에서 `/dev/ttyACM0` 인식 확인).
+2. 플래싱 스크립트 실행 (`pyserial` 필요):
+   ```bash
+   ./flash_emmc_usb.sh
+   # 또는 새로 빌드한 out 디렉토리 지정:
+   # ./flash_emmc_usb.sh /path/to/zephyr-sr200-2.1.2/build/rtp_video_call_lvgl_ws7_ov5647/out
+   ```
+   - Boot Partition 1 (`0x0`): `preboot.subimg.bin`
+   - User Partition 0 (`0x85000` / sector `0x428`): `hpcore.subimg.bin`
+   - User Partition 0 (`0x885000` / sector `0x4428`): `ulpcore.subimg.bin`
+3. 플래싱 완료 후 부트스트랩을 **eMMC 부팅(`100`: SW3 2-3 ON, SW3 1-4 OFF, JP1 open)**으로 전환하고 Reset / 전원 재인가.
 
 ### 4. SL1680 배포 및 실행
 ```bash
