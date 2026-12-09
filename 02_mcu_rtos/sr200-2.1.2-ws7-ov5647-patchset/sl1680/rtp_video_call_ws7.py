@@ -339,7 +339,7 @@ def build_tx_pipeline(device: str, board_ip: str, board_port: int,
         "v4l2h264enc",
         "output-io-mode=mmap",
         "capture-io-mode=mmap",
-        f"extra-controls=controls,h264_profile=0,video_gop_size=15,video_bitrate={bitrate},"
+        f"extra-controls=controls,h264_profile=0,video_gop_size={fps},video_bitrate={bitrate},"
         "video_bitrate_mode=1,generate_access_unit_delimiters=0",
         "!",
         "h264parse",
@@ -367,11 +367,11 @@ def build_tx_pipeline_description(device: str, board_ip: str, board_port: int,
     f"v4l2src device={shlex.quote(str(device))} ! "
         f"video/x-raw,width={width},height={height},framerate={fps}/1 ! "
         "tee name=camera_tee "
-        "camera_tee. ! queue max-size-buffers=2 leaky=downstream ! "
+        "camera_tee. ! queue max-size-buffers=1 leaky=downstream ! "
         "videoconvert ! videoscale ! "
         f"video/x-raw,format=I420,width={width},height={height},framerate={fps}/1 ! "
         "v4l2h264enc output-io-mode=mmap capture-io-mode=mmap "
-        f"extra-controls=controls,h264_profile=0,video_gop_size=15,video_bitrate={bitrate},"
+        f"extra-controls=controls,h264_profile=0,video_gop_size={fps},video_bitrate={bitrate},"
         "video_bitrate_mode=1,generate_access_unit_delimiters=0 ! h264parse ! "
         "video/x-h264,stream-format=byte-stream,alignment=au ! "
         "rtph264pay pt=96 mtu=1200 config-interval=-1 aggregate-mode=none ! "
@@ -1467,8 +1467,8 @@ def main() -> int:
                         help="Host V4L2 camera device")
     parser.add_argument("--width", type=int, default=640,
                         help="Encoded video width (default: 1280)")
-    parser.add_argument("--height", type=int, default=480,
-                        help="Encoded video height (default: 720)")
+    parser.add_argument("--height", type=int, default=360,
+                        help="Encoded video height (default: 360)")
     parser.add_argument("--fps", type=int, default=15,
                         help="Encoded video frame rate (default: 15)")
     parser.add_argument("--bitrate", type=int, default=500_000,

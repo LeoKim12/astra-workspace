@@ -1,0 +1,18 @@
+[Unit]
+Description=Synaptics 2.1.2 RTP Video Call UI (WS 7-inch 800x480)
+After=weston.service wlan_start.service wpa_supplicant@wlan0.service
+Wants=weston.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/root/rtp_video_call
+Environment=HOME=/home/root
+Environment=XDG_RUNTIME_DIR=/var/run/user/0
+Environment=QT_QPA_PLATFORM=wayland
+ExecStartPre=/bin/sh -c "for i in $(seq 1 30); do ls /var/run/user/0/wayland-* 2>/dev/null | grep -vq lock && break; sleep 1; done; for i in $(seq 1 20); do ip -4 addr show wlan0 2>/dev/null | grep -q \"inet \" && exit 0; sleep 1; done; exit 0"
+ExecStart=/bin/sh -c "WD=$(basename $(ls /var/run/user/0/wayland-* | grep -v lock | head -n 1)); export WAYLAND_DISPLAY=$WD; exec /usr/bin/python3 /home/root/rtp_video_call/rtp_video_call.py --sl --width 640 --height 360 --fps 15 --log-level info"
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

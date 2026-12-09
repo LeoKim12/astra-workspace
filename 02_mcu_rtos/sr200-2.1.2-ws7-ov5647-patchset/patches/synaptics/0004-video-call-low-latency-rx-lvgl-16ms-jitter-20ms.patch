@@ -1,0 +1,41 @@
+From 7c905650b076240636468c799aa0cf6c0c7b6f4a Mon Sep 17 00:00:00 2001
+From: LeoKim12 <99783181+LeoKim12@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:51:01 +0900
+Subject: [PATCH] Video call: reduce RX latency (LVGL 16ms refresh, 20ms jitter
+ buffer, 3 RX buffers)
+
+---
+ samples/media_demo_app/rtp_video_call/include/lv_conf.h | 2 +-
+ samples/media_demo_app/rtp_video_call/prj.conf          | 3 ++-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/samples/media_demo_app/rtp_video_call/include/lv_conf.h b/samples/media_demo_app/rtp_video_call/include/lv_conf.h
+index 31fed00..9a63337 100644
+--- a/samples/media_demo_app/rtp_video_call/include/lv_conf.h
++++ b/samples/media_demo_app/rtp_video_call/include/lv_conf.h
+@@ -15,7 +15,7 @@
+ #define LV_USE_STDLIB_STRING LV_STDLIB_CLIB
+ #define LV_USE_STDLIB_SPRINTF LV_STDLIB_CLIB
+ #define LV_USE_OS LV_OS_NONE
+-#define LV_DEF_REFR_PERIOD 66
++#define LV_DEF_REFR_PERIOD 16
+ #define LV_DRAW_BUF_STRIDE_ALIGN 64
+ #define LV_DRAW_BUF_ALIGN 64
+ #define LV_ATTRIBUTE_MEM_ALIGN __aligned(64)
+diff --git a/samples/media_demo_app/rtp_video_call/prj.conf b/samples/media_demo_app/rtp_video_call/prj.conf
+index 5d3a948..9b3f5f9 100644
+--- a/samples/media_demo_app/rtp_video_call/prj.conf
++++ b/samples/media_demo_app/rtp_video_call/prj.conf
+@@ -104,7 +104,8 @@ CONFIG_RTP_VIDEO_DISCOVERY_PORT=6001
+ CONFIG_RTP_VIDEO_MTU=1200
+ CONFIG_RTP_VIDEO_IDR_PERIOD=30
+ CONFIG_RTP_VIDEO_RX_BUFFER_SIZE=131072
+-CONFIG_RTP_VIDEO_RX_BUFFER_COUNT=6
++CONFIG_RTP_VIDEO_RX_BUFFER_COUNT=3
++CONFIG_MEDIA_RTP_JITTER_LATENCY_MS=20
+ CONFIG_RTP_VIDEO_RX_MAX_DATAGRAM_SIZE=2048
+ 
+ #Enable Power Domain
+-- 
+2.53.0
+

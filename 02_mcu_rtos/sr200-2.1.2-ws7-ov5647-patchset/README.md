@@ -32,13 +32,16 @@ sr200-2.1.2-ws7-ov5647-patchset/
 │   ├── synaptics/
 │   │   ├── 0001-ws7-lcd-idle-main-and-ft5336-touch.patch
 │   │   ├── 0002-ov5647-csi1-driver-and-720p-full-isp.patch
-│   │   └── 0003-video-call-hd-venc-idr15-qp26-and-rtp-350us-pacing.patch
+│   │   ├── 0003-video-call-hd-venc-idr15-qp26-and-rtp-350us-pacing.patch
+│   │   └── 0004-video-call-low-latency-rx-lvgl-16ms-jitter-20ms.patch
 │   └── srsdk/
 │       ├── 0001-ws7-cpcb-ovl1-offset-and-idle-main-native-size.patch
 │       └── 0002-ov5647-full-isp-adapter-and-pq-tuning.patch
 └── sl1680/
     ├── 0001-sl1680-rtp-video-call-ws7-800x480-and-h264-tx-fix.patch
-    └── rtp_video_call_ws7.py
+    ├── rtp_video_call_ws7.py
+    ├── rtp-video-call.service
+    └── videocall.png
 ```
 
 ---
@@ -101,7 +104,8 @@ sr200-2.1.2-ws7-ov5647-patchset/
 
 ### 패치 파일
 - `patches/synaptics/0003-video-call-hd-venc-idr15-qp26-and-rtp-350us-pacing.patch`
-- `sl1680/0001-sl1680-rtp-video-call-ws7-800x480-and-h264-tx-fix.patch` (`sl1680/rtp_video_call_ws7.py`)
+- `patches/synaptics/0004-video-call-low-latency-rx-lvgl-16ms-jitter-20ms.patch`
+- `sl1680/0001-sl1680-rtp-video-call-ws7-800x480-and-h264-tx-fix.patch` (`sl1680/rtp_video_call_ws7.py`, `sl1680/rtp-video-call.service`, `sl1680/videocall.png`)
 
 ### SR200 측 수정
 1. **H.264 VENC 720p 화질 및 빠른 복구**:
@@ -109,16 +113,25 @@ sr200-2.1.2-ws7-ov5647-patchset/
    - `synaptics/subsys/media/plugins/src/VideoEncoder.cpp`: HD(`>=1280`) 시 `IDR=15` (15 fps 기준 1.0초 복구), `bitrate=2 Mbps`, `INIT_QP=26 [20..34]` (FHD `28 [22..38]`)
 2. **RTP 송신 패킷 페이싱**:
    - `synaptics/subsys/media/plugins/src/RtpUdp.cpp`: `RtpSink`의 `zsock_send()` 성공 직후 `k_usleep(350)` 추가 — 720p IDR 멀티패킷(~46 패킷) Wi-Fi 버스트 유실(움직임 모자이크) 방지.
+3. **수신(RX) 저지연 최적화 (`0004`)**:
+   - `synaptics/samples/media_demo_app/rtp_video_call/include/lv_conf.h`: `LV_DEF_REFR_PERIOD` `66` → **`16`** (15 Hz → 60 Hz, LVGL 표시 및 버퍼 반환 지연 축소)
+   - `synaptics/samples/media_demo_app/rtp_video_call/prj.conf`: `CONFIG_MEDIA_RTP_JITTER_LATENCY_MS=20` (`80 ms` → `20 ms`), `CONFIG_RTP_VIDEO_RX_BUFFER_COUNT=3` (`6` → `3`), 기본 `CONFIG_LOG_DEFAULT_LEVEL=2` 유지 (프레임당 동기 UART 블로킹 방지).
 
 ### SL1680 호스트 앱 (`rtp_video_call.py`) 수정
-1. **Waveshare 7인치 800×480 디스플레이 대응**:
+1. **Waveshare 7인치 800×480 디스플레이 대응 & 16:9 와이드 송신**:
    - `window.showFullScreen()`, 컴팩트 헤더/버튼/키패드 배치로 하단 메뉴 잘림 해소.
-2. **USB 카메라(Logitech Brio 100) 포맷 협상**:
+   - 기본 송신 해상도를 **`640×360@15fps` (16:9)**로 설정해 SR200 800×480 화면의 영상 영역을 와이드로 채우고 픽셀 수·지연 절감.
+   - 송신 큐 `max-size-buffers=1 leaky=downstream`으로 불필요한 프레임 버퍼링 제거.
+2. **USB 카메라(Logitech Brio 100) 포맷 협상 및 자동 탐지**:
    - `v4l2src` caps에서 강제 `format=NV12` 제거 (`YUYV` 카메라가 `videoconvert ! ... ! format=I420`로 협상되도록 수정).
+   - `--camera` 생략 시 `discover_camera()`가 재부팅마다 바뀌는 Brio 100 노드(`/dev/video2`, `/dev/video8` 등)를 자동 탐지.
 3. **SR200 VDEC 첫 프레임 정지 해결 (핵심)**:
-   - `v4l2h264enc extra-controls`에 **`h264_profile=0`**, **`generate_access_unit_delimiters=0`**, **`video_gop_size=15`** 추가 (AUD `nal=9` 제거 및 Baseline 프로파일 고정).
+   - `v4l2h264enc extra-controls`에 **`h264_profile=0`**, **`generate_access_unit_delimiters=0`**, **`video_gop_size={fps}`** 추가 (AUD `nal=9` 제거 및 Baseline 프로파일 고정).
    - `h264parse`에서 중복 `config-interval=-1` 제거 (`rtph264pay config-interval=-1`만 유지하여 SPS/PPS 중복 삽입 방지).
    - 기본 `--bitrate`를 `2000000` → `500000` (500 kbps)으로 낮춰 SR200 단일 Wi-Fi 4381 양방향 부하 안정화.
+4. **부팅 자동 실행 및 Weston 하단 패널 전화기 아이콘**:
+   - `sl1680/rtp-video-call.service`: `weston.service` + `wlan0` IPv4 할당 대기 후 자동 실행 (`Restart=on-failure`이므로 **Exit**로 바탕화면 복귀 가능).
+   - `sl1680/videocall.png` (`50×50` 초록색 전화기 아이콘)을 `/usr/share/syna-weston-desktop/videocall.png`에 배치하고 `/etc/xdg/weston/weston.ini` 런처 등록.
 
 ---
 
@@ -170,17 +183,20 @@ west build --sysbuild -b sr257_rdk@C/sr257/cm85 \
    - User Partition 0 (`0x885000` / sector `0x4428`): `ulpcore.subimg.bin`
 3. 플래싱 완료 후 부트스트랩을 **eMMC 부팅(`100`: SW3 2-3 ON, SW3 1-4 OFF, JP1 open)**으로 전환하고 Reset / 전원 재인가.
 
-### 4. SL1680 배포 및 실행
+### 4. SL1680 배포 및 자동 실행 설정
 ```bash
 adb shell mkdir -p /home/root/rtp_video_call
 adb push sl1680/rtp_video_call_ws7.py /home/root/rtp_video_call/rtp_video_call.py
 adb push /path/to/zephyr-sr200-2.1.2/synaptics/samples/media_demo_app/rtp_video_call/tools/synaptics_logo.png /home/root/rtp_video_call/
+adb push sl1680/videocall.png /usr/share/syna-weston-desktop/videocall.png
+adb push sl1680/rtp-video-call.service /etc/systemd/system/rtp-video-call.service
+adb shell "systemctl daemon-reload && systemctl enable --now rtp-video-call.service"
 
-# SL1680 터미널에서 실행
+# 수동 실행 시 (--camera 생략 시 Brio 100 자동 탐지):
 export XDG_RUNTIME_DIR=/var/run/user/0
 export WAYLAND_DISPLAY=wayland-1
 cd /home/root/rtp_video_call
-python3 rtp_video_call.py --sl --camera /dev/video2 --width 640 --height 480 --fps 15 --log-level info
+python3 rtp_video_call.py --sl --width 640 --height 360 --fps 15 --log-level info
 ```
 
 ---
