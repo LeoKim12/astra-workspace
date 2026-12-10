@@ -1,0 +1,14 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ * HiFi5 Audio DSP Overlay: 16 kHz DMIC + 16 kHz I2S0/TAS2572 on shared 12.288 MHz LP audio clock
+ */
+
+&dmic {
+	syna,clock-div-reg = "lp_pdm_ser_div";
+	clock-frequency = <3072000>;
+};
+
+/* 12.288 MHz / (16000 * 2 * 32) - 1 = 11 (0xB) */
+&i2s0 {
+	syna,ser-clk-div = <0xB>;
+};

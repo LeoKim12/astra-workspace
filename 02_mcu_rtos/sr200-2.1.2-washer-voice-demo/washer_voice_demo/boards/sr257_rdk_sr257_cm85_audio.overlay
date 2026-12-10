@@ -1,0 +1,27 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ * CM85 LP Audio Clock & Pinmux companion overlay for HiFi5 Audio DSP.
+ * CM85 sets up shared LP PLL2 (98.304 MHz / 8 = 12.288 MHz) and leaves
+ * ULP_I2C1 / TAS2572 / DMIC / I2S0 ownership to HiFi5.
+ */
+
+&lp_pll2 {
+	clock-frequency = <98304000>;
+};
+
+&dmic {
+	clocks = <&lp_clkctl kDT_CLOCK_LP_SER_PDM0>;
+	clock-frequency = <3072000>;
+};
+
+&ulp_i2c1 {
+	status = "disabled";
+};
+
+&tas2572_l {
+	status = "disabled";
+};
+
+&lp_spi1 {
+	status = "disabled";
+};
