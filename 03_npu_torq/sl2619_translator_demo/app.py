@@ -130,6 +130,17 @@ class AudioTestWindow(QMainWindow):
         self.translator.stop_session()
         self.stack.setCurrentWidget(self.audio_page)
 
+    def _make_exit_btn(self) -> QPushButton:
+        btn = QPushButton("✕")
+        btn.setFixedSize(44, 42)
+        btn.setStyleSheet(
+            "QPushButton { background-color: #7f1d1d; color: #fecaca; border-radius: 10px; "
+            "font-size: 16px; font-weight: bold; border: none; }"
+            "QPushButton:pressed { background-color: #991b1b; }"
+        )
+        btn.clicked.connect(self.close)
+        return btn
+
     # ------------------------------------------------------------------
     # Page 1: Audio Test (SR200 ui_audio_test.c layout)
     # ------------------------------------------------------------------
@@ -165,13 +176,14 @@ class AudioTestWindow(QMainWindow):
         hdr.addLayout(title_box, 1)
 
         self.mode_badge = QLabel("IDLE")
-        self.mode_badge.setFixedSize(164, 40)
+        self.mode_badge.setFixedSize(148, 40)
         self.mode_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.mode_badge.setStyleSheet(
             "background-color: #475569; color: white; border-radius: 20px; "
             "font-size: 14px; font-weight: bold;"
         )
         hdr.addWidget(self.mode_badge)
+        hdr.addWidget(self._make_exit_btn())
         vbox.addLayout(hdr)
 
         # ---- Card 1: Mic Level Meter & HW Status ----
@@ -354,13 +366,13 @@ class AudioTestWindow(QMainWindow):
         self.pair_btns: dict[str, QPushButton] = {}
         for pair, label in (("ko-en", "KO↔EN"), ("ko-ja", "KO↔JA"), ("ko-zh", "KO↔ZH")):
             b = QPushButton(label)
-            b.setFixedSize(92, 42)
+            b.setFixedSize(86, 42)
             b.clicked.connect(lambda _c=False, p=pair: self.translator.set_pair(p))
             self.pair_btns[pair] = b
             hdr.addWidget(b)
 
         self.btn_dir = QPushButton("AUTO")
-        self.btn_dir.setFixedSize(92, 42)
+        self.btn_dir.setFixedSize(86, 42)
         self.btn_dir.setStyleSheet(
             "QPushButton { background-color: #0d9488; color: white; border-radius: 10px; "
             "font-size: 13px; font-weight: bold; border: none; }"
@@ -372,13 +384,14 @@ class AudioTestWindow(QMainWindow):
         hdr.addStretch(1)
 
         self.tr_badge = QLabel("IDLE")
-        self.tr_badge.setFixedSize(150, 42)
+        self.tr_badge.setFixedSize(128, 42)
         self.tr_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.tr_badge.setStyleSheet(
             "background-color: #475569; color: white; border-radius: 21px; "
             "font-size: 13px; font-weight: bold;"
         )
         hdr.addWidget(self.tr_badge)
+        hdr.addWidget(self._make_exit_btn())
         vbox.addLayout(hdr)
 
         # ---- Source Speech Card ----
