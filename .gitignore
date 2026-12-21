@@ -8,6 +8,7 @@
 
 03_npu_torq/torq-examples/
 03_npu_torq/torq-tools/
+03_npu_torq/sl2619_translator_demo/models/
 03_npu_torq/.venv*
 03_npu_torq/.uv-*
 
