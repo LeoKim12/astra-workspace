@@ -1,0 +1,222 @@
+--- a/examples/connectivity/wifi_test_app/CMakeLists.txt
++++ b/examples/connectivity/wifi_test_app/CMakeLists.txt
+@@ -30,6 +30,7 @@
+ 		${CMAKE_CURRENT_LIST_DIR}/wifi_app_common.c
+ 		${CMAKE_CURRENT_LIST_DIR}/wifi_app_os.c
+ 		${CMAKE_CURRENT_LIST_DIR}/wifi_app_bt.c
++		${CMAKE_CURRENT_LIST_DIR}/wifi_lcd.c
+         ${CMAKE_SOURCE_DIR}/connectivity/wifi/mhd/APPS/src/api_adapter/wifi_csi_decoder.c
+     )
+ 
+--- a/examples/connectivity/wifi_test_app/main.c
++++ b/examples/connectivity/wifi_test_app/main.c
+@@ -17,6 +17,7 @@
+ #include "wifi_app_ping.h"
+ #include "wifi_app_mhd.h"
+ #include "wifi_app_bt.h"
++#include "wifi_lcd.h"
+ #if defined(CONFIG_MODULE_PWR_MNG_ENABLED) && (CONFIG_MODULE_PWR_MNG_ENABLED == 1)
+ #include "pwr_mng.h"
+ #endif /* CONFIG_MODULE_PWR_MNG_ENABLED */
+@@ -54,6 +55,67 @@
+ struct netif *sta_netif = NULL;
+ struct netif *ap_netif = NULL;
+ bool wifi_ap_isup = false;
++static char s_lcd_ssid[33] = "-";
++
++#define WIFI_AUTO_CFG_FILE  "wifi_auto.conf"
++#define WIFI_AUTO_CFG_MAGIC 0x57494649U
++
++typedef struct {
++    uint32_t magic;
++    uint32_t sec_type; /* 0=Open, 1=WPA2-PSK, 2=WPA3-SAE, 3=WPA3-OWE */
++    char ssid[33];
++    char password[65];
++} wifi_saved_cfg_t;
++
++static wifi_saved_cfg_t s_pending_cfg = { 0 };
++static bool s_has_pending_cfg = false;
++
++static int wifi_save_credentials(const wifi_saved_cfg_t *cfg)
++{
++    FILE *fp = fopen(WIFI_AUTO_CFG_FILE, "wb");
++    if (!fp) {
++        shell_printf("[WIFI] Failed to open %s for writing\n", WIFI_AUTO_CFG_FILE);
++        return -1;
++    }
++    size_t written = fwrite(cfg, 1, sizeof(*cfg), fp);
++    fflush(fp);
++    fclose(fp);
++    if (written != sizeof(*cfg)) {
++        shell_printf("[WIFI] Failed to write %s\n", WIFI_AUTO_CFG_FILE);
++        return -1;
++    }
++    shell_printf("[WIFI] Saved credentials for '%s' to flash\n", cfg->ssid);
++    return 0;
++}
++
++static bool wifi_load_credentials(wifi_saved_cfg_t *out)
++{
++    FILE *fp = fopen(WIFI_AUTO_CFG_FILE, "rb");
++    if (!fp) {
++        return false;
++    }
++    size_t n = fread(out, 1, sizeof(*out), fp);
++    fclose(fp);
++    if (n != sizeof(*out) || out->magic != WIFI_AUTO_CFG_MAGIC || out->ssid[0] == '\0') {
++        return false;
++    }
++    out->ssid[sizeof(out->ssid) - 1] = '\0';
++    out->password[sizeof(out->password) - 1] = '\0';
++    return true;
++}
++
++static int wifi_test_cmd_forget(int argc, char **argv)
++{
++    UNUSED_VAR(argc);
++    UNUSED_VAR(argv);
++    s_has_pending_cfg = false;
++    if (remove(WIFI_AUTO_CFG_FILE) == 0) {
++        shell_printf("[WIFI] Saved credentials removed\n");
++    } else {
++        shell_printf("[WIFI] No saved credentials found\n");
++    }
++    return 0;
++}
+ 
+ /* CSI state tracking */
+ static wifi_csi_config_t g_csi_config = { 0 };
+@@ -690,6 +752,18 @@
+ 	sta_cfg.netif = NULL;
+ 	sta_cfg.interface = wifi_sta_interface;
+ 
++	memset(&s_pending_cfg, 0, sizeof(s_pending_cfg));
++	s_pending_cfg.magic = WIFI_AUTO_CFG_MAGIC;
++	s_pending_cfg.sec_type = (uint32_t)strtoul(argv[2], NULL, 0);
++	snprintf(s_pending_cfg.ssid, sizeof(s_pending_cfg.ssid), "%s", sta_cfg.ssid ? sta_cfg.ssid : "");
++	if (sta_cfg.password) {
++		snprintf(s_pending_cfg.password, sizeof(s_pending_cfg.password), "%s", sta_cfg.password);
++	}
++	s_has_pending_cfg = true;
++
++	snprintf(s_lcd_ssid, sizeof(s_lcd_ssid), "%s", sta_cfg.ssid ? sta_cfg.ssid : "-");
++	wifi_lcd_set_status("CONNECTING...", s_lcd_ssid, "-", "-");
++
+ 	/* Attempt to connect to the configured access point */
+ 	wifi_result_t ret = wifi_sta_connect(&sta_cfg);
+ 	if (ret != WIFI_RESULT_SUCCESS) {
+@@ -2227,18 +2301,32 @@
+ void wifi_netif_status_callback(struct netif *netif)
+ {
+ 	char ipv4_str[IP_ADDR_STR_LEN];
++	char ip_buf[IP_ADDR_STR_LEN] = "0.0.0.0";
++	char gw_buf[IP_ADDR_STR_LEN] = "0.0.0.0";
+ 	const ip4_addr_t *pIP;
+ 
+ 	if (netif_is_up(netif)) {
+ 		pIP = netif_ip4_addr(netif);
++		if (!ip4_addr_isany_val(*pIP)) {
++			ip4addr_ntoa_r(pIP, ip_buf, sizeof(ip_buf));
++		}
+ 		IP_ADDR_PRINT(pIP, ipv4_str, "IP");
+ 		pIP = netif_ip4_netmask(netif);
+ 		IP_ADDR_PRINT(pIP, ipv4_str, "Netmask");
+ 		pIP = netif_ip4_gw(netif);
++		if (!ip4_addr_isany_val(*pIP)) {
++			ip4addr_ntoa_r(pIP, gw_buf, sizeof(gw_buf));
++		}
+ 		IP_ADDR_PRINT(pIP, ipv4_str, "Gateway");
+ 		netif_set_default(netif);
++		if (netif == sta_netif) {
++			wifi_lcd_set_status("CONNECTED", s_lcd_ssid, ip_buf, gw_buf);
++		}
+ 	} else {
+ 		shell_printf("[Wifi] netif down\n");
++		if (netif == sta_netif) {
++			wifi_lcd_set_status("DISCONNECTED", s_lcd_ssid, "0.0.0.0", "0.0.0.0");
++		}
+ 	}
+ }
+ 
+@@ -2263,6 +2351,7 @@
+ 
+             /* Store context */
+             ctx->wifi_ready = 1;
++            wifi_lcd_init();
+             break;
+ 
+         case WIFI_EVENT_STA_CONNECTED:
+@@ -2270,6 +2359,11 @@
+                    event->connected.bssid[0], event->connected.bssid[1],
+                    event->connected.bssid[2], event->connected.bssid[3],
+                    event->connected.bssid[4], event->connected.bssid[5]);
++            if (s_has_pending_cfg) {
++                wifi_save_credentials(&s_pending_cfg);
++                s_has_pending_cfg = false;
++            }
++            wifi_lcd_set_status("CONNECTED", s_lcd_ssid, "DHCP...", "-");
+ 
+             /* Store context with connection details */
+             memcpy(ctx->bssid, event->connected.bssid, MAX_BSSID_LEN);
+@@ -2294,6 +2388,7 @@
+ 	    break;
+ 
+ 	case WIFI_EVENT_STA_DISCONNECTED:
++        wifi_lcd_set_status("DISCONNECTED", s_lcd_ssid, "0.0.0.0", "0.0.0.0");
+         if (wifi_static_ip_config == TRUE) {
+             /* static IP is configured */
+             shell_printf("[Wifi] static IP retained\n");
+@@ -2366,6 +2461,44 @@
+ 		return;
+ 	}
+ 
++	/* Auto-connect if credentials were previously saved in DAX flash */
++	{
++		static wifi_saved_cfg_t saved_cfg;
++		if (wifi_load_credentials(&saved_cfg)) {
++			wifi_sta_config_t auto_cfg;
++			memset(&auto_cfg, 0, sizeof(auto_cfg));
++			auto_cfg.ssid = saved_cfg.ssid;
++			auto_cfg.netif = NULL;
++			auto_cfg.interface = wifi_sta_interface;
++			switch (saved_cfg.sec_type) {
++				case 0:
++					auto_cfg.mode = WIFI_SECURITY_NONE;
++					auto_cfg.password = NULL;
++					break;
++				case 2:
++					auto_cfg.mode = WIFI_SECURITY_WPA3_SAE;
++					auto_cfg.password = saved_cfg.password;
++					break;
++				case 3:
++					auto_cfg.mode = WIFI_SECURITY_WPA3_OWE;
++					auto_cfg.password = NULL;
++					break;
++				case 1:
++				default:
++					auto_cfg.mode = WIFI_SECURITY_WPA2_PSK;
++					auto_cfg.password = saved_cfg.password;
++					break;
++			}
++			snprintf(s_lcd_ssid, sizeof(s_lcd_ssid), "%s", saved_cfg.ssid);
++			wifi_lcd_set_status("CONNECTING...", s_lcd_ssid, "-", "-");
++			shell_printf("[WIFI] Auto-connecting to saved SSID '%s'...\n", saved_cfg.ssid);
++			if (wifi_sta_connect(&auto_cfg) != WIFI_RESULT_SUCCESS) {
++				shell_printf("[WIFI] Auto-connect failed\n");
++				wifi_lcd_set_status("DISCONNECTED", s_lcd_ssid, "0.0.0.0", "0.0.0.0");
++			}
++		}
++	}
++
+ 	wifi_mgt_thread_id = NULL;
+ 	osThreadExit();
+ }
+@@ -2727,6 +2860,8 @@
+ 
+ static wifi_test_cmd_t wifi_test_cmds[] = {
+     { "help", wifi_test_cmd_help },
++    { "lcd", wifi_lcd_shell_cmd },
++    { "forget", wifi_test_cmd_forget },
+     { "ver", wifi_test_cmd_ver },
+     { "scan", wifi_test_cmd_scan },
+     { "scanresults", wifi_test_cmd_scanresults },
