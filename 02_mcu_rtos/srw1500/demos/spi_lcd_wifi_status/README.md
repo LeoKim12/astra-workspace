@@ -1,6 +1,6 @@
 # SRW1500 Demo: 1.8" SPI TFT LCD (128x160 ST7735S) + Wi-Fi Auto-Connect Status Display
 
-Synaptics **SRW1500 EVB (`SYN95312QDEV_P215`)**의 `J10` 헤더에 **1.8" 128x160 SPI TFT LCD (ST7735S)**를 연결하고, **Wi-Fi 연결 상태 / SSID / IP / Gateway**를 실시간으로 표시하며 **DAX Flash 자동 저장 및 부팅 시 자동 연결**까지 구현한 데모입니다.
+Synaptics **SRW1500 EVB (`SYN95312QDEV_P215`)**의 `J10` 헤더에 **1.8" 128x160 SPI TFT LCD (ST7735S)**를 연결하고, **Wi-Fi 연결 상태 / SSID / IP / Gateway**를 실시간으로 표시하며 **전용 XSPI Flash 섹터(`0x700000`) 저장 및 부팅 시 자동 연결**까지 구현한 데모입니다.
 
 ---
 
@@ -59,7 +59,7 @@ Synaptics **SRW1500 EVB (`SYN95312QDEV_P215`)**의 `J10` 헤더에 **1.8" 128x16
 
 이 폴더에 포함된 파일:
 - [src/wifi_lcd.h](./src/wifi_lcd.h), [src/wifi_lcd.c](./src/wifi_lcd.c): 128x160 ST7735S(가로 `160x128`) GPIO Bit-Bang SPI 드라이버, 5x7 ASCII 폰트 렌더러, `STATUS / SSID / IP / GW` 화면 UI, `wifi lcd` 실시간 디버그 명령어
-- [patches/wifi_test_app_lcd_autoconnect.patch](./patches/wifi_test_app_lcd_autoconnect.patch): `examples/connectivity/wifi_test_app/{main.c,CMakeLists.txt}` 패치 (LCD 이벤트 연동 + DAX Flash 자격증명 자동 저장/부팅 시 자동 연결 + `wifi forget` 명령어)
+- [patches/wifi_test_app_lcd_autoconnect.patch](./patches/wifi_test_app_lcd_autoconnect.patch): `examples/connectivity/wifi_test_app/{main.c,CMakeLists.txt}` 패치 (LCD 이벤트 연동 + XSPI Flash `0x700000` 섹터 저장 `wifi save` / 부팅 시 자동 연결 / `wifi forget` 명령어)
 
 ### 적용 및 빌드
 ```bash
@@ -80,13 +80,16 @@ make build
 ```
 
 ### 사용 방법
-1. 최초 1회 콘솔(`/dev/ttyUSB1`, `230400 bps`)에서 연결:
+1. 최초 1회 콘솔(`/dev/ttyUSB0`, `230400 bps`)에서 연결 후 저장:
    ```text
    wifi connect <SSID> 1 <비밀번호>
+   # LCD에 CONNECTED + IP 표시 확인 후:
+   wifi save
    ```
-   연결 성공 시 DAX Flash(`wifi_auto.conf`)에 자동 저장되고, LCD에 **`STATUS: CONNECTED`**, **`SSID`**, **`IP`**, **`GW`**가 표시됩니다.
-2. 이후 보드를 재부팅하면 별도 콘솔 입력 없이 **부팅 직후 자동 연결 → IP 획득 → LCD 표시**까지 진행됩니다.
+   `[WIFI] Saved credentials for '<SSID>' to XSPI flash (0x700000)`가 출력되며 전용 4KB XSPI Flash 섹터에 영구 저장됩니다.
+2. 이후 보드를 재부팅(전원 재인가 포함)하면 별도 콘솔 입력 없이 **부팅 직후 자동 연결 → IP 획득 → LCD 표시**까지 자동으로 진행됩니다.
 3. 추가 콘솔 명령어:
+   - `wifi save [<SSID> <보안모드> [비밀번호]]`: 현재/지정 AP 정보를 XSPI Flash(`0x700000`)에 저장
    - `wifi forget`: Flash에 저장된 Wi-Fi 정보 삭제
    - `wifi lcd <color HEX | madctl HEX | inv 0|1 | colmod HEX | size W H | redraw | reinit>`: LCD 실시간 테스트
 
@@ -101,3 +104,5 @@ make build
 | 모든 배선/저항 정상인데 화면 무반응 | **`STRAP8`, `STRAP9`가 `PU(11)`**이면 `DAPSEL=11`(MCU JTAG)로 고정되어 `MCU_GPIO22~25` 출력 차단 | 실행 시 `J29`에서 **`STRAP5, 8, 9` 모두 제거(Open)** + Power-cycle |
 | 하드웨어 SPI 사용 시 흰 화면 유지 | SDK의 `spi_master_transmit_blocking()`이 TX FIFO 비움만 확인하고 `SPIM_SR BUSY` 완료 전에 리턴해 `D/C` 타이밍이 어긋남 | `SPIM_SR` `BUSY` 대기 또는 연속 `CS` 기반 GPIO Bit-Bang SPI 사용 |
 | 부팅 시 화면이 절반만 그려지고 이후 콘솔 `wifi lcd` 명령 무반응 | **WLAN 펌웨어 부팅 시 `GCI` 핀먹스(`SOC_GPIO_2~4`, `SOC_SDIO_DATA_2~3`)를 덮어씀** | `wifi_lcd_init()`를 **`WIFI_EVENT_READY` 이후**로 이동 + 매 전송 직전 `lcd_ensure_pins()`로 GCI 핀먹스 복구 |
+| DAX(`fopen`)로 Wi-Fi 정보 저장 후 재부팅 시 부팅 먹통 | `clib_file_dax.c`의 `dax_filesystem_init()`가 마운트 타임아웃 시 `while(1)` 무한 루프 진입 | DAX 파티션을 건드리지 않고 미사용 4KB XSPI 섹터(**`0x700000`**)에 직접 저장 |
+| `p_xspi_flash->cmsis.EraseSector()` 호출 시 보드 멈춤 | SDK `xspi_flash.c`에서 `cmsis.EraseSector` 포인터가 **`NULL`** (미지원) | **`p_xspi_flash->aux.erase_sector_blocking()`** 사용 |

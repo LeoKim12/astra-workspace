@@ -76,7 +76,7 @@ make build
 
 #### UART0 콘솔 (`SW7` TX, `SW6` RX, `SW9` RTS, `SW15` CTS — 2핀 DIP)
 - `wifi_test_app_defconfig`는 기본적으로 **`CONFIG_UART0_FTDI_GPADC_PINS=y`**가 활성화되어 있어 UART0가 `GPADC_IN4/6`으로 출력됩니다.
-- 따라서 **`SW7`, `SW6` (및 `SW9`, `SW15`)를 `01` (1번 OFF, 2번 ON)**으로 설정해야 `/dev/ttyUSB1`에서 콘솔이 출력됩니다.
+- 따라서 **`SW7`, `SW6` (및 `SW9`, `SW15`)를 `01` (1번 OFF, 2번 ON)**으로 설정해야 `/dev/ttyUSB0`에서 콘솔이 출력됩니다.
 - *(참고: `CONFIG_UART0_FTDI_GPADC_PINS=n`인 앱에서는 `10` — 1번 ON, 2번 OFF 사용)*
 
 ### 2.3 Strap 점퍼 설정 (`J28`, `J29` — Sheet 12)
@@ -163,10 +163,10 @@ EOF
 ## 4. 시리얼 콘솔 및 Wi-Fi 기본 테스트
 
 ### 4.1 UART0 콘솔 접속
-FT4232HQ의 Channel B(`BDBUS`)가 UART0(M52 Shell)에 연결되어 있으므로 보통 **`/dev/ttyUSB1`** (`230400 bps, 8N1, No flow control`)입니다.
+FT4232HQ의 **Channel A (`ADBUS`)가 UART0 (M52 Shell)**, **Channel B (`BDBUS`, `ftdi_channel 1`)가 JTAG**에 연결되어 있으므로 콘솔 포트는 **`/dev/ttyUSB0`** (`230400 bps, 8N1, No flow control`)입니다.
 ```bash
 # picocom (종료: Ctrl+A 후 Ctrl+X)
-picocom -b 230400 /dev/ttyUSB1
+picocom -b 230400 /dev/ttyUSB0
 ```
 연결 후 `Enter`를 누르면 `srw1500#` 프롬프트가 출력됩니다.
 

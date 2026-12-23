@@ -10,28 +10,31 @@
  
 --- a/examples/connectivity/wifi_test_app/main.c
 +++ b/examples/connectivity/wifi_test_app/main.c
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,8 @@
  #include "wifi_app_ping.h"
  #include "wifi_app_mhd.h"
  #include "wifi_app_bt.h"
 +#include "wifi_lcd.h"
++#include "xspi_flash.h"
  #if defined(CONFIG_MODULE_PWR_MNG_ENABLED) && (CONFIG_MODULE_PWR_MNG_ENABLED == 1)
  #include "pwr_mng.h"
  #endif /* CONFIG_MODULE_PWR_MNG_ENABLED */
-@@ -54,6 +55,67 @@
+@@ -54,6 +56,110 @@
  struct netif *sta_netif = NULL;
  struct netif *ap_netif = NULL;
  bool wifi_ap_isup = false;
 +static char s_lcd_ssid[33] = "-";
 +
-+#define WIFI_AUTO_CFG_FILE  "wifi_auto.conf"
-+#define WIFI_AUTO_CFG_MAGIC 0x57494649U
++#define WIFI_AUTO_CFG_FLASH_OFFSET 0x700000U /* Dedicated 4KB sector in unused Download area (0x700000..0xB7FFFF) */
++#define WIFI_AUTO_CFG_SECTOR_SIZE  0x1000U
++#define WIFI_AUTO_CFG_MAGIC        0x57494649U
 +
 +typedef struct {
 +    uint32_t magic;
 +    uint32_t sec_type; /* 0=Open, 1=WPA2-PSK, 2=WPA3-SAE, 3=WPA3-OWE */
 +    char ssid[33];
 +    char password[65];
++    uint8_t pad[2];    /* 4-byte aligned total size (108 bytes) */
 +} wifi_saved_cfg_t;
 +
 +static wifi_saved_cfg_t s_pending_cfg = { 0 };
@@ -39,31 +42,42 @@
 +
 +static int wifi_save_credentials(const wifi_saved_cfg_t *cfg)
 +{
-+    FILE *fp = fopen(WIFI_AUTO_CFG_FILE, "wb");
-+    if (!fp) {
-+        shell_printf("[WIFI] Failed to open %s for writing\n", WIFI_AUTO_CFG_FILE);
++    int32_t rc;
++
++    if (!p_xspi_flash->aux.is_initialized()) {
++        rc = p_xspi_flash->cmsis.Initialize(NULL);
++        if (rc != ARM_DRIVER_OK) {
++            shell_printf("[WIFI] Flash init failed (%ld)\n", (long)rc);
++            return -1;
++        }
++    }
++    rc = p_xspi_flash->aux.set_rw_sectors(WIFI_AUTO_CFG_FLASH_OFFSET / WIFI_AUTO_CFG_SECTOR_SIZE, 1);
++    if (rc != ARM_DRIVER_OK) {
++        shell_printf("[WIFI] Flash set_rw_sectors failed (%ld)\n", (long)rc);
 +        return -1;
 +    }
-+    size_t written = fwrite(cfg, 1, sizeof(*cfg), fp);
-+    fflush(fp);
-+    fclose(fp);
-+    if (written != sizeof(*cfg)) {
-+        shell_printf("[WIFI] Failed to write %s\n", WIFI_AUTO_CFG_FILE);
++    rc = p_xspi_flash->aux.erase_sector_blocking(WIFI_AUTO_CFG_FLASH_OFFSET);
++    if (rc != ARM_DRIVER_OK) {
++        shell_printf("[WIFI] Flash erase failed (%ld)\n", (long)rc);
 +        return -1;
 +    }
-+    shell_printf("[WIFI] Saved credentials for '%s' to flash\n", cfg->ssid);
++    rc = p_xspi_flash->cmsis.ProgramData(WIFI_AUTO_CFG_FLASH_OFFSET, cfg, sizeof(*cfg));
++    if (rc != ARM_DRIVER_OK) {
++        shell_printf("[WIFI] Flash program failed (%ld)\n", (long)rc);
++        return -1;
++    }
++    shell_printf("[WIFI] Saved credentials for '%s' to XSPI flash (0x%06X)\n",
++                 cfg->ssid, (unsigned)WIFI_AUTO_CFG_FLASH_OFFSET);
 +    return 0;
 +}
 +
 +static bool wifi_load_credentials(wifi_saved_cfg_t *out)
 +{
-+    FILE *fp = fopen(WIFI_AUTO_CFG_FILE, "rb");
-+    if (!fp) {
++    int32_t rc = p_xspi_flash->cmsis.ReadData(WIFI_AUTO_CFG_FLASH_OFFSET, out, sizeof(*out));
++    if (rc != ARM_DRIVER_OK) {
 +        return false;
 +    }
-+    size_t n = fread(out, 1, sizeof(*out), fp);
-+    fclose(fp);
-+    if (n != sizeof(*out) || out->magic != WIFI_AUTO_CFG_MAGIC || out->ssid[0] == '\0') {
++    if (out->magic != WIFI_AUTO_CFG_MAGIC || out->ssid[0] == '\0' || (uint8_t)out->ssid[0] == 0xFFU) {
 +        return false;
 +    }
 +    out->ssid[sizeof(out->ssid) - 1] = '\0';
@@ -71,22 +85,52 @@
 +    return true;
 +}
 +
++static int wifi_test_cmd_save(int argc, char **argv)
++{
++    if (argc == 1) {
++        if (!s_has_pending_cfg || s_pending_cfg.ssid[0] == '\0') {
++            shell_printf("Usage: wifi save [<ssid> <security> [password]]\n");
++            return -1;
++        }
++        return wifi_save_credentials(&s_pending_cfg);
++    }
++    if (argc != 3 && argc != 4) {
++        shell_printf("Usage: wifi save [<ssid> <security> [password]]\n");
++        return -1;
++    }
++    memset(&s_pending_cfg, 0, sizeof(s_pending_cfg));
++    s_pending_cfg.magic = WIFI_AUTO_CFG_MAGIC;
++    s_pending_cfg.sec_type = (uint32_t)strtoul(argv[2], NULL, 0);
++    snprintf(s_pending_cfg.ssid, sizeof(s_pending_cfg.ssid), "%s", argv[1]);
++    if (argc == 4) {
++        snprintf(s_pending_cfg.password, sizeof(s_pending_cfg.password), "%s", argv[3]);
++    }
++    s_has_pending_cfg = true;
++    return wifi_save_credentials(&s_pending_cfg);
++}
++
 +static int wifi_test_cmd_forget(int argc, char **argv)
 +{
++    int32_t rc;
 +    UNUSED_VAR(argc);
 +    UNUSED_VAR(argv);
 +    s_has_pending_cfg = false;
-+    if (remove(WIFI_AUTO_CFG_FILE) == 0) {
-+        shell_printf("[WIFI] Saved credentials removed\n");
++    if (!p_xspi_flash->aux.is_initialized()) {
++        p_xspi_flash->cmsis.Initialize(NULL);
++    }
++    p_xspi_flash->aux.set_rw_sectors(WIFI_AUTO_CFG_FLASH_OFFSET / WIFI_AUTO_CFG_SECTOR_SIZE, 1);
++    rc = p_xspi_flash->aux.erase_sector_blocking(WIFI_AUTO_CFG_FLASH_OFFSET);
++    if (rc == ARM_DRIVER_OK) {
++        shell_printf("[WIFI] Saved credentials erased from flash\n");
 +    } else {
-+        shell_printf("[WIFI] No saved credentials found\n");
++        shell_printf("[WIFI] Flash erase failed (%ld)\n", (long)rc);
 +    }
 +    return 0;
 +}
  
  /* CSI state tracking */
  static wifi_csi_config_t g_csi_config = { 0 };
-@@ -690,6 +752,18 @@
+@@ -690,6 +796,18 @@
  	sta_cfg.netif = NULL;
  	sta_cfg.interface = wifi_sta_interface;
  
@@ -105,7 +149,7 @@
  	/* Attempt to connect to the configured access point */
  	wifi_result_t ret = wifi_sta_connect(&sta_cfg);
  	if (ret != WIFI_RESULT_SUCCESS) {
-@@ -2227,18 +2301,32 @@
+@@ -2227,18 +2345,32 @@
  void wifi_netif_status_callback(struct netif *netif)
  {
  	char ipv4_str[IP_ADDR_STR_LEN];
@@ -138,7 +182,7 @@
  	}
  }
  
-@@ -2263,6 +2351,7 @@
+@@ -2263,6 +2395,7 @@
  
              /* Store context */
              ctx->wifi_ready = 1;
@@ -146,19 +190,15 @@
              break;
  
          case WIFI_EVENT_STA_CONNECTED:
-@@ -2270,6 +2359,11 @@
+@@ -2270,6 +2403,7 @@
                     event->connected.bssid[0], event->connected.bssid[1],
                     event->connected.bssid[2], event->connected.bssid[3],
                     event->connected.bssid[4], event->connected.bssid[5]);
-+            if (s_has_pending_cfg) {
-+                wifi_save_credentials(&s_pending_cfg);
-+                s_has_pending_cfg = false;
-+            }
 +            wifi_lcd_set_status("CONNECTED", s_lcd_ssid, "DHCP...", "-");
  
              /* Store context with connection details */
              memcpy(ctx->bssid, event->connected.bssid, MAX_BSSID_LEN);
-@@ -2294,6 +2388,7 @@
+@@ -2294,6 +2428,7 @@
  	    break;
  
  	case WIFI_EVENT_STA_DISCONNECTED:
@@ -166,7 +206,7 @@
          if (wifi_static_ip_config == TRUE) {
              /* static IP is configured */
              shell_printf("[Wifi] static IP retained\n");
-@@ -2366,6 +2461,44 @@
+@@ -2366,6 +2501,44 @@
  		return;
  	}
  
@@ -211,11 +251,12 @@
  	wifi_mgt_thread_id = NULL;
  	osThreadExit();
  }
-@@ -2727,6 +2860,8 @@
+@@ -2727,6 +2900,9 @@
  
  static wifi_test_cmd_t wifi_test_cmds[] = {
      { "help", wifi_test_cmd_help },
 +    { "lcd", wifi_lcd_shell_cmd },
++    { "save", wifi_test_cmd_save },
 +    { "forget", wifi_test_cmd_forget },
      { "ver", wifi_test_cmd_ver },
      { "scan", wifi_test_cmd_scan },
